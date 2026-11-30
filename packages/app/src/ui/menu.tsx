@@ -74,11 +74,11 @@ export function MainMenu() {
       <Backdrop id="main-menu" build={mainMenuBackdrop} />
       {!top && (
         <>
-          <div class="mm-shutdown-notice" role="note"><b>{appText('shutdownNotice')}</b></div>
+          {/* shutdown notice removed */}
           <MainMenuTextButtons />
           <ProfileButton />
           <PatchNotes />
-          <PortLinks />
+          {/* PortLinks removed */}
         </>
       )}
       {top === 'singleplayer' && <SingleplayerSubmenu />}
