@@ -10,6 +10,7 @@ import { BackButton, NGoldArrowButton } from './buttons';
 import { charSelectBg } from '../render/scene';
 import { transitionView } from './transition';
 import { characters, popMenu } from './menu';
+import { CharacterSelectButton } from './charselect';
 
 const safe = <T,>(f: () => T, d: T) => { try { return f(); } catch { return d; } };
 const isZh = () => safe(() => G.LocManager.Instance.Language === 'zhs', true);
@@ -406,8 +407,8 @@ export function MultiplayerScreen() {
               {p ? (
                 <>
                   <img
-                    src={imageUrl(`images/ui/character_select/char_select_${chEntry}.png`) ?? imageUrl(`images/ui/top_panel/character_icon_${chEntry}.png`) ?? ''}
-                    style={{ width: '120px', height: '120px', objectFit: 'contain', filter: 'drop-shadow(0 6px 14px rgba(0,0,0,0.6))' }}
+                    src={imageUrl(`images/packed/character_select/char_select_${chEntry}.png`) ?? imageUrl(`images/ui/top_panel/character_icon_${chEntry}.png`) ?? ''}
+                    style={{ width: '100px', height: '148px', objectFit: 'contain', borderRadius: '14px', filter: 'drop-shadow(0 6px 14px rgba(0,0,0,0.6))' }}
                   />
                   <div style={{ textAlign: 'center' }}>
                     <div style={{ fontSize: '26px', fontWeight: 700, color: '#fff6e2' }}>{chTitle}</div>
@@ -449,35 +450,25 @@ export function MultiplayerScreen() {
         </div>
       )}
 
-      {/* Character Picker Row */}
+      {/* Character Picker Row (native NCharacterSelectButton portraits) */}
       <div
         style={{
-          position: 'absolute', left: '50%', top: '615px', transform: 'translateX(-50%)',
-          display: 'flex', gap: '18px', padding: '16px 26px', borderRadius: '22px',
-          background: 'rgba(12, 15, 24, 0.82)', border: '1px solid rgba(255,255,255,0.15)',
+          position: 'absolute', left: '50%', top: '600px', transform: 'translateX(-50%)',
+          display: 'flex', gap: '16px', alignItems: 'center',
         }}
       >
         {chars.map(({ c, locked }) => {
           const id = String(c.Id.Entry).toLowerCase();
           const selected = safe(() => localLp?.character?.Id?.Equals(c.Id), false);
           return (
-            <button
+            <CharacterSelectButton
               key={id}
-              type="button"
-              disabled={locked}
-              onClick={() => selectChar(c, locked)}
-              style={{
-                width: '104px', height: '104px', borderRadius: '18px', padding: '8px', cursor: locked ? 'not-allowed' : 'pointer',
-                background: selected ? 'rgba(239, 200, 81, 0.24)' : 'rgba(255,255,255,0.05)',
-                border: selected ? '3px solid #efc851' : '1px solid rgba(255,255,255,0.15)',
-                opacity: locked ? 0.35 : 1, display: 'flex', alignItems: 'center', justifyContent: 'center',
-              }}
-            >
-              <img
-                src={imageUrl(locked ? 'images/packed/character_select/char_select_lock.png' : `images/ui/character_select/char_select_${id}.png`) ?? ''}
-                style={{ width: '82px', height: '82px', objectFit: 'contain' }}
-              />
-            </button>
+              c={c}
+              locked={locked}
+              selected={selected}
+              enabled={!busy}
+              onSelect={() => selectChar(c, locked)}
+            />
           );
         })}
       </div>
