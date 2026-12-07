@@ -77,8 +77,40 @@ const inputAllowed = () => !S.traveling && S.mode === 'none';
 const travelable = (n: MapNode) => (S.debugTravel && !S.traveling) || (S.travelEnabled && n.state === St.Travelable);
 const pivot = (n: MapNode) => (n.kind === 'normal' ? [28, 28] : n.kind === 'ancient' ? [104, 104] : [187, 153]);
 
+const boundVoteSyncs = new WeakSet<object>();
+export function refreshMapVotes() { invalidate(); }
+function ensureVoteEventsBound() {
+  const sync = safe(() => G.RunManager.Instance?.MapSelectionSynchronizer, null);
+  if (!sync || boundVoteSyncs.has(sync)) return;
+  boundVoteSyncs.add(sync);
+  sync.PlayerVoteChanged = $.dcombine(sync.PlayerVoteChanged, refreshMapVotes);
+  sync.PlayerVoteCancelled = $.dcombine(sync.PlayerVoteCancelled, refreshMapVotes);
+  sync.PlayerVotesCleared = $.dcombine(sync.PlayerVotesCleared, refreshMapVotes);
+}
+
+function nodeVotes(n: MapNode): { chars: string[]; mine: boolean } {
+  const r = rs();
+  const players = safe(() => list(r?.Players), []);
+  if (players.length <= 1) return { chars: [], mine: false };
+  const sync = safe(() => G.RunManager.Instance?.MapSelectionSynchronizer, null);
+  if (!sync) return { chars: [], mine: false };
+  const me = getLocalPlayer(r);
+  const gen = sync.MapGenerationCount;
+  const chars: string[] = [];
+  let mine = false;
+  for (const p of players) {
+    const v = safe(() => sync.GetVote(p), null);
+    if (v && v.mapGenerationCount === gen && v.coord?.col === n.p.coord.col && v.coord?.row === n.p.coord.row) {
+      chars.push(safe(() => String(p.Character.Id.Entry).toLowerCase(), 'ironclad'));
+      if (me && p.NetId === me.NetId) mine = true;
+    }
+  }
+  return { chars, mine };
+}
+
 // ------------------------------------------------------------------ NMapScreen.SetMap
 export function setMap(map: any, seed: number, clearDrawings: boolean) {
+  ensureVoteEventsBound();
   const r = rs();
   S.map = map; S.seed = seed >>> 0;
   S.nodes = []; S.byKey.clear(); S.paths.clear();
@@ -163,6 +195,7 @@ function refreshAllPointVisuals() { for (const n of S.nodes) refreshVisuals(n); 
 // ------------------------------------------------------------------ open / close
 export function openMap(fromTopBar = false) {
   if (S.isOpen) return;
+  ensureVoteEventsBound();
   const r = rs();
   S.isOpen = true; S.visible = true; ui.mapOpen = true;
   // NBackButton: moved to its hidden position, then enabled when past the act's first floor (it slides in)
@@ -301,12 +334,17 @@ export function initMarker(coord: any) { setMarker(nodeAt(coord)); }
 
 /** NMapScreen.OnMapPointSelectedLocally: vote for the point (single player: travel). */
 function selectLocally(n: MapNode) {
+  ensureVoteEventsBound();
   const r = rs(), me = getLocalPlayer(r) ?? r.Players[0];
+  if (safe(() => list(r.Players).length > 1, false)) {
+    playOneShot('event:/sfx/ui/clicks/ui_click');
+  }
   const vote = new G.MapVote().$zero_MapVote();
   vote.coord = n.p.coord;
   vote.mapGenerationCount = G.RunManager.Instance.MapSelectionSynchronizer.MapGenerationCount;
   const src = new G.RunLocation().$ctor_RunLocation$2(r.CurrentMapCoord, r.CurrentActIndex);
   G.RunManager.Instance.ActionQueueSynchronizer.RequestEnqueue(new G.VoteForMapCoordAction().$ctor_VoteForMapCoordAction(me, src, vote));
+  invalidate();
 }
 /** NMapScreen.TravelToMapCoord: the chosen node's circle and brush burst, the path inking in, the marker, the fade. */
 export async function travelToMapCoord(coord: any) {
@@ -563,7 +601,8 @@ function press(n: MapNode, e: PointerEvent) {
 }
 /** NMapPoint.OnRelease. */
 function release(n: MapNode) {
-  if (travelable(n) && (n.p.coord.row !== 0 || seenFtue('map_select_ftue')) && S.mode === 'none') selectLocally(n);
+  const multi = safe(() => list(rs()?.Players).length > 1, false);
+  if (travelable(n) && (multi || n.p.coord.row !== 0 || seenFtue('map_select_ftue')) && S.mode === 'none') selectLocally(n);
 }
 function tweenHover(n: MapNode, to: number, dur: number, trans?: number) {
   const t = new $.WebTween();
@@ -803,6 +842,42 @@ const TRANS: Record<Anim, (t: 'scale' | 'alpha' | 'outline') => string> = {
 };
 const hovered = (n: MapNode) => (n.anim === 'hover' && n.focus) || (n.kind === 'normal' && S.highlight >= 0 && S.highlight === n.p.PointType);
 
+function NodeVoteBadges({ n }: { n: MapNode }) {
+  const { chars, mine } = nodeVotes(n);
+  if (!chars.length) return null;
+  return (
+    <>
+      {mine && (
+        <div
+          style={{
+            position: 'absolute', inset: '-10px', borderRadius: '999px',
+            border: '3px solid rgba(239, 200, 81, 0.92)',
+            boxShadow: '0 0 18px rgba(239, 200, 81, 0.65)',
+            pointerEvents: 'none', zIndex: 5,
+          }}
+        />
+      )}
+      <div
+        style={{
+          position: 'absolute', left: '50%', top: '-36px', transform: 'translateX(-50%)',
+          display: 'flex', gap: '4px', alignItems: 'center', pointerEvents: 'none', zIndex: 7,
+        }}
+      >
+        {chars.map((ch, idx) => (
+          <div
+            key={`${ch}-${idx}`}
+            style={{
+              width: '32px', height: '32px', backgroundSize: 'contain', backgroundRepeat: 'no-repeat', backgroundPosition: 'center',
+              backgroundImage: url(imageUrl(`images/packed/map/icons/map_marker_${ch}.png`)),
+              filter: 'drop-shadow(0 2px 6px rgba(0,0,0,0.85))',
+            }}
+          />
+        ))}
+      </div>
+    </>
+  );
+}
+
 function NormalPoint({ n, act }: { n: MapNode; act: any }) {
   const [icon, outline] = iconNames(n);
   const bg = act.MapBgColor;
@@ -823,6 +898,7 @@ function NormalPoint({ n, act }: { n: MapNode; act: any }) {
         </div>
         {quest && <div class="mp-quest" style={{ backgroundImage: url(imageUrl('images/packed/map/icons/map_spoils_map_marker.png')), transform: `scale(${scale})` }} />}
       </div>
+      <NodeVoteBadges n={n} />
       {n.circle && (
         <div class={'mp-circle' + (n.circle.play ? ' play' : '')} style={{ '--rot': `${n.circle.rot}deg`, '--s': n.circle.s } as any}>
           <CircleFrames play={n.circle.play} />
@@ -855,6 +931,7 @@ function AncientPoint({ n, act }: { n: MapNode; act: any }) {
         <div class="mp-anc-outline" style={{ maskImage: url(imageUrl(`images/packed/map/ancients/ancient_node_${id}_outline.png`)), backgroundColor: css(hov && tv ? OUTLINE_HOVER : act.MapBgColor), transition: tr('background-color', 'outline') }} />
         <div class="mp-anc-img" style={{ maskImage: url(imageUrl(`images/packed/map/ancients/ancient_node_${id}.png`)), backgroundColor: css(color), transition: tr('background-color', 'alpha') }} />
       </div>
+      <NodeVoteBadges n={n} />
     </div>
   );
 }
@@ -872,6 +949,7 @@ function BossPoint({ n, act }: { n: MapNode; act: any }) {
           <div class="mp-boss-img" style={{ maskImage: url(imageUrl(path + '.png')), backgroundColor: css(on ? act.MapTraveledColor : act.MapUntraveledColor) }} />
         </div>
       )}
+      <NodeVoteBadges n={n} />
     </div>
   );
 }
@@ -947,7 +1025,23 @@ export function MapScreen() {
   const act = r.Act;
   const paper = ['MapTopBgPath', 'MapMidBgPath', 'MapBotBgPath'].map((k) => imageUrl(safe(() => act[k], '')));
   const dot = (d: Dot) => url(tinted('compressed', 'map/map_dot', d.color));
-  const me = safe(() => (getLocalPlayer(r) ?? r.Players[0]).Character.Id.Entry.toLowerCase(), '');
+  const localP = getLocalPlayer(r) ?? r.Players[0];
+  const me = safe(() => localP.Character.Id.Entry.toLowerCase(), '');
+  const players = safe(() => list(r.Players), []);
+  const sync = safe(() => G.RunManager.Instance?.MapSelectionSynchronizer, null);
+  const isZhs = safe(() => G.LocManager?.Instance?.Language === 'zhs', true);
+  let votedCount = 0;
+  let myVoted = false;
+  if (players.length > 1 && sync) {
+    const gen = sync.MapGenerationCount;
+    for (const p of players) {
+      const v = safe(() => sync.GetVote(p), null);
+      if (v && v.mapGenerationCount === gen) {
+        votedCount++;
+        if (localP && p.NetId === localP.NetId) myVoted = true;
+      }
+    }
+  }
   return (
     <div class={'map-screen' + (S.mode !== 'none' ? ` drawing-${S.mode}` : '')}
       onPointerDown={onPointerDown} onWheel={onWheel}>
@@ -970,6 +1064,24 @@ export function MapScreen() {
           {marker.visible && <div class="map-marker" ref={(e) => { els.marker = e; }} style={{ backgroundImage: url(imageUrl(`images/packed/map/icons/map_marker_${me}.png`)) }} />}
         </div>
       </div>
+      {players.length > 1 && S.travelEnabled && !S.traveling && (
+        <div
+          style={{
+            position: 'absolute', top: '96px', left: '50%', transform: 'translateX(-50%)',
+            padding: '8px 22px', borderRadius: '999px',
+            background: 'rgba(14, 17, 26, 0.85)',
+            border: myVoted ? '1.5px solid rgba(110, 231, 183, 0.65)' : '1.5px solid rgba(239, 200, 81, 0.7)',
+            color: myVoted ? '#a7f3d0' : '#fef08a',
+            fontSize: '20px', fontWeight: 700, letterSpacing: '0.5px',
+            boxShadow: '0 8px 24px rgba(0,0,0,0.5)', pointerEvents: 'none', zIndex: 18,
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {myVoted
+            ? (isZhs ? `已投票选路，等待队友选择（${votedCount}/${players.length}）… 可点击其他节点改票` : `Vote cast — waiting for teammates (${votedCount}/${players.length})…`)
+            : (isZhs ? `联机选路：请点击闪烁的关卡节点投票（已就绪 ${votedCount}/${players.length}）` : `Co-op Map: Click a flashing node to vote (${votedCount}/${players.length} ready)`)}
+        </div>
+      )}
       <Legend />
       <BackButton enabled={back.enabled} onClick={() => closeMap()} />
       <DrawingTools />

@@ -1,7 +1,7 @@
 // Hand-written replacements for generated members whose C# semantics JS numbers cannot express (int32 overflow etc.).
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import * as G from './gen/sts2';
-import { ext, stubOf } from './rt/core';
+import { ext, stubOf, str } from './rt/core';
 import { toSignal, vfs } from './rt/godot';
 import { toTask } from './rt/task';
 import { WebTween } from './rt/tween';
@@ -120,5 +120,38 @@ if (g.ENetPacket) {
     resp.status = this._packetBytes[1];
     resp.netId = readU64Be(this._packetBytes, 2);
     return resp;
+  };
+}
+
+/** RunLocationTargetedMessageBuffer.RegisterMessageHandler: generated code binds generic HandleMessage($T_T, message, senderId)
+ *  via $.bindFn(this, this.HandleMessage) without currying $T_T. NetMessageBus invokes handler(message, senderId) with 2 args,
+ *  shifting arguments so message.Location is undefined and blocking ActionQueueSynchronizer / Event / Rest / Reward messages. */
+if (g.RunLocationTargetedMessageBuffer) {
+  g.RunLocationTargetedMessageBuffer.prototype.RegisterMessageHandler = function ($T_T: any, handler: any) {
+    const AnonymousDelegate = (message: any, senderId: any) => {
+      handler(message, senderId);
+    };
+    this._logger.VeryDebug(`Register message handler ${str(handler)} for ${str($T_T)}`, 1);
+    let typeAndMessageHandlers = null;
+    for (const messageHandler of this._messageHandlers) {
+      if (messageHandler.messageType == $T_T) {
+        typeAndMessageHandlers = messageHandler;
+      }
+    }
+    if (typeAndMessageHandlers == null) {
+      const messageHandlerDelegate = (message: any, senderId: any) => {
+        this.HandleMessage($T_T, message, senderId);
+      };
+      typeAndMessageHandlers = new g.RunLocationTargetedMessageBuffer_TypeAndMessageHandlers().$zero_RunLocationTargetedMessageBuffer_TypeAndMessageHandlers();
+      typeAndMessageHandlers.messageType = $T_T;
+      typeAndMessageHandlers.netServiceHandler = messageHandlerDelegate;
+      typeAndMessageHandlers.handlers = [];
+      this._gameService.RegisterMessageHandler($T_T, messageHandlerDelegate);
+      this._messageHandlers.Add(typeAndMessageHandlers);
+    }
+    const mh = new g.RunLocationTargetedMessageBuffer_MessageHandler().$zero_RunLocationTargetedMessageBuffer_MessageHandler();
+    mh.anonymizedHandler = AnonymousDelegate;
+    mh.originalHandler = handler;
+    typeAndMessageHandlers.handlers.Add(mh);
   };
 }

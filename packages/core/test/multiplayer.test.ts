@@ -125,4 +125,105 @@ describe('Multiplayer ENet transport & StartRunLobby handshake', () => {
       try { clientNet?.Disconnect(0, true); } catch {}
     }
   });
+
+  it('delivers RunLocationTargetedMessageBuffer messages (VoteForMapCoordAction -> MoveToMapCoordAction) across Host and Client', async () => {
+    const G: any = boot();
+    const port = 19779;
+    let clientNet: any = null;
+    const hostNet = new G.NetHostGameService().$ctor_NetHostGameService();
+    hostNet.StartENetHost(port, 4);
+
+    const noop = {
+      PlayerConnected: () => {}, PlayerChanged: () => {}, RemotePlayerDisconnected: () => {},
+      LocalPlayerDisconnected: () => {}, AscensionChanged: () => {}, MaxAscensionChanged: () => {},
+      SeedChanged: () => {}, ModifiersChanged: () => {}, BeginRun: () => {},
+    };
+    const unlockState = G.SaveManager.Instance.GenerateUnlockStateFromProgress();
+    const hostLobby = new G.StartRunLobby().$ctor_StartRunLobby$4(G.GameMode.Standard, hostNet, noop, 4);
+    hostLobby.AddLocalHostPlayer(unlockState, 0);
+
+    const pump = setInterval(() => {
+      hostNet.Update();
+      clientNet?.Update();
+    }, 5);
+
+    try {
+      const init = new G.ENetClientConnectionInitializer().$ctor_ENetClientConnectionInitializer(2, 'loopback', port);
+      const joinFlow = new G.JoinFlow().$ctor_JoinFlow();
+      const sceneTree = G.$.ext('Godot.Engine').GetMainLoop();
+      const joinRes = await joinFlow.Begin(init, sceneTree);
+      clientNet = joinFlow.NetService;
+
+      const clientLobby = new G.StartRunLobby().$ctor_StartRunLobby$4(G.GameMode.Standard, clientNet, noop, 4);
+      clientLobby.InitializeFromMessage(joinRes.joinResponse);
+      hostLobby.CleanUp(false);
+      clientLobby.CleanUp(false);
+
+      // Build identical 2-player RunStates on Host and Client
+      const seed = 'MPVOTETEST';
+      const mkState = () => {
+        const p1 = G.Player.CreateForNewRun$CharacterModel_UnlockState_UInt64(G.ModelDb.Character(G.Ironclad), unlockState, 1);
+        const p2 = G.Player.CreateForNewRun$CharacterModel_UnlockState_UInt64(G.ModelDb.Character(G.Defect), unlockState, 2);
+        const acts = Array.from(G.ActModel.GetRandomList(seed, unlockState, true)).map((a: any) => a.ToMutable());
+        return G.RunState.CreateForNewRun([p1, p2], acts, [], 0, seed);
+      };
+      const hostRs = mkState();
+      const clientRs = mkState();
+
+      const startLoc = new G.RunLocation().$ctor_RunLocation$2(new G.MapCoord().$ctor_MapCoord$2(3, 0), 0);
+      const targetCoord = new G.MapCoord().$ctor_MapCoord$2(2, 1);
+
+      const hostBuf = new G.RunLocationTargetedMessageBuffer().$ctor_RunLocationTargetedMessageBuffer(hostNet);
+      const clientBuf = new G.RunLocationTargetedMessageBuffer().$ctor_RunLocationTargetedMessageBuffer(clientNet);
+      hostBuf.OnRunLocationChanged(startLoc);
+      clientBuf.OnRunLocationChanged(startLoc);
+
+      const hostQSet = new G.ActionQueueSet().$ctor_ActionQueueSet(hostRs.Players);
+      const clientQSet = new G.ActionQueueSet().$ctor_ActionQueueSet(clientRs.Players);
+      const hostQSync = new G.ActionQueueSynchronizer().$ctor_ActionQueueSynchronizer(hostRs, hostQSet, hostBuf, hostNet);
+      const clientQSync = new G.ActionQueueSynchronizer().$ctor_ActionQueueSynchronizer(clientRs, clientQSet, clientBuf, clientNet);
+
+      const hostMapSync = new G.MapSelectionSynchronizer().$ctor_MapSelectionSynchronizer(hostNet, hostQSync, hostRs);
+      const clientMapSync = new G.MapSelectionSynchronizer().$ctor_MapSelectionSynchronizer(clientNet, clientQSync, clientRs);
+      hostMapSync.OnRunLocationChanged(startLoc);
+      clientMapSync.OnRunLocationChanged(startLoc);
+
+      // Client requests enqueue of VoteForMapCoordAction -> travels over ENet + RunLocationTargetedMessageBuffer to Host,
+      // and Host broadcasts ActionEnqueuedMessage back to Client
+      const clientVote = new G.MapVote().$zero_MapVote();
+      clientVote.coord = targetCoord;
+      clientVote.mapGenerationCount = clientMapSync.MapGenerationCount;
+      const clientP2 = clientRs.GetPlayer(2);
+      clientQSync.RequestEnqueue(new G.VoteForMapCoordAction().$ctor_VoteForMapCoordAction(clientP2, startLoc, clientVote));
+
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Drain enqueued VoteForMapCoordAction on both Host and Client
+      const hostReady1 = hostQSet.GetReadyAction();
+      expect(hostReady1).toBeInstanceOf(G.VoteForMapCoordAction);
+      hostMapSync.PlayerVotedForMapCoord(hostRs.GetPlayer(2), startLoc, clientVote);
+      expect(hostMapSync.GetVote(hostRs.GetPlayer(2))?.coord?.col).toBe(2);
+
+      const clientReady1 = clientQSet.GetReadyAction();
+      expect(clientReady1).toBeInstanceOf(G.VoteForMapCoordAction);
+
+      // Also verify direct broadcast message (OptionIndexChosenMessage) through RunLocationTargetedMessageBuffer
+      let receivedEventChoice: { optionIndex: number; senderId: number } | null = null;
+      hostBuf.RegisterMessageHandler(G.OptionIndexChosenMessage, (msg: any, senderId: number) => {
+        receivedEventChoice = { optionIndex: msg.optionIndex, senderId };
+      });
+      const optMsg = new G.OptionIndexChosenMessage().$zero_OptionIndexChosenMessage();
+      optMsg.type = G.OptionIndexType.Event;
+      optMsg.optionIndex = 1;
+      optMsg.location = startLoc;
+      clientNet.SendMessage$2(G.OptionIndexChosenMessage, optMsg);
+
+      await new Promise((r) => setTimeout(r, 40));
+      expect(receivedEventChoice).toEqual({ optionIndex: 1, senderId: 2 });
+    } finally {
+      clearInterval(pump);
+      try { hostNet.Disconnect(0, true); } catch {}
+      try { clientNet?.Disconnect(0, true); } catch {}
+    }
+  });
 });

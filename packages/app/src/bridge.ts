@@ -19,7 +19,7 @@ import { openChest, chestSkin, chestGold, playSpriteVfx, extinguishRestFire } fr
 import { playCombatVfx, playItemThrow } from './render/cardfx';
 import { screenShake, screenRumble, screenShakeTrauma, hitStop } from './ui/screenshake';
 import { OrbManagerView } from './ui/orbs';
-import { setMap, openMap, closeMap, isMapVisible, setTravelEnabled, setDebugTravelEnabled, mapTraveling, initMarker, travelToMapCoord, spawnActBanner } from './ui/map';
+import { setMap, openMap, closeMap, isMapVisible, setTravelEnabled, setDebugTravelEnabled, mapTraveling, initMarker, travelToMapCoord, spawnActBanner, refreshMapVotes } from './ui/map';
 import { view, fracX } from './view';
 
 const NRun = N('NRun');
@@ -1173,7 +1173,7 @@ export class MapView extends NMapScreen {
   get IsTraveling() { return mapTraveling.get(); }
   set IsTraveling(v: boolean) { mapTraveling.set(v); }
   InitMarker(coord: any) { initMarker(coord); }
-  RefreshAllMapPointVotes() {}
+  RefreshAllMapPointVotes() { refreshMapVotes(); }
   TravelToMapCoord(coord: any) { return travelToMapCoord(coord); }
   HighlightPointType() {}
   CleanUp() { if (G.RunManager.Instance.IsSinglePlayerOrFakeMultiplayer) G.CombatManager.Instance.Unpause(); }
