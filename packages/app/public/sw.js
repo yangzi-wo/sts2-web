@@ -23,7 +23,7 @@ self.addEventListener('fetch', (e) => {
   const scope = new URL(self.registration.scope).pathname;
   // the wiki (packages/wiki) is a separate static site: its pages stay out of the game's caches; the assets/ images it
   // shows still go through them
-  if (url.pathname.startsWith(scope + 'wiki/')) return;
+  if (url.pathname.startsWith(scope + 'wiki/') || url.pathname.startsWith(scope + 'mp/')) return;
   const isAsset = url.pathname.startsWith(scope + 'assets/');
   e.respondWith((async () => {
     if (isAsset || url.pathname.startsWith(scope + 'js/')) {

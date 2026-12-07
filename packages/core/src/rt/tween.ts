@@ -4,12 +4,34 @@
 
 // ------------------------------------------------------------------ process frames
 const frameFns = new Set<(dt: number) => boolean | void>();
-let pending = false, last = 0;
+let pending = false, last = 0, schedGen = 0;
 /** Engine.TimeScale for process frames (NHitStop): every frame callback gets the scaled delta. */
 let engineScale = 1;
 export function setEngineTimeScale(s: number) { engineScale = s; }
-const schedule = (f: (now: number) => void) =>
-  typeof requestAnimationFrame === 'function' ? requestAnimationFrame(f) : setTimeout(() => f(performance.now()), 16);
+const isHidden = () => typeof document !== 'undefined' && document.hidden;
+function schedule(f: (now: number) => void) {
+  const gen = ++schedGen;
+  let watchdog: any = null;
+  const run = (now: number) => {
+    if (watchdog != null) { clearTimeout(watchdog); watchdog = null; }
+    if (gen === schedGen) f(now);
+  };
+  if (typeof requestAnimationFrame === 'function' && !isHidden()) {
+    requestAnimationFrame(run);
+    // Chromium also pauses rAF on occluded windows (covered by a maximized window even when document.hidden is false);
+    // an 80 ms watchdog seamlessly takes over whenever rAF is stalled.
+    watchdog = setTimeout(() => run(performance.now()), 80);
+  } else {
+    setTimeout(() => run(performance.now()), 33);
+  }
+}
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    // If a requestAnimationFrame was queued right before the tab became hidden, browsers freeze it indefinitely;
+    // re-schedule with setTimeout so multiplayer handshakes, timers and action queues keep advancing in the background.
+    if (pending && document.hidden) schedule(loop);
+  });
+}
 function loop(now: number) {
   const dt = (last ? Math.max(0, (now - last) / 1000) : 1 / 60) * engineScale;
   last = now;

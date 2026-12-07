@@ -89,4 +89,40 @@ describe('Multiplayer ENet transport & StartRunLobby handshake', () => {
       try { clientNet?.Disconnect(0, true); } catch {}
     }
   });
+
+  it('succeeds via bindActiveNetService background timer even when requestAnimationFrame is completely stalled', async () => {
+    const G: any = boot();
+    const origRaf = (globalThis as any).requestAnimationFrame;
+    // Simulate occluded/background browser window where rAF never fires
+    (globalThis as any).requestAnimationFrame = () => 0;
+    const port = 19778;
+    let clientNet: any = null;
+    const hostNet = new G.NetHostGameService().$ctor_NetHostGameService();
+    hostNet.StartENetHost(port, 4);
+    G.bindActiveNetService(hostNet);
+
+    const noop = {
+      PlayerConnected: () => {}, PlayerChanged: () => {}, RemotePlayerDisconnected: () => {},
+      LocalPlayerDisconnected: () => {}, AscensionChanged: () => {}, MaxAscensionChanged: () => {},
+      SeedChanged: () => {}, ModifiersChanged: () => {}, BeginRun: () => {},
+    };
+    const hostLobby = new G.StartRunLobby().$ctor_StartRunLobby$4(G.GameMode.Standard, hostNet, noop, 4);
+    hostLobby.AddLocalHostPlayer(G.SaveManager.Instance.GenerateUnlockStateFromProgress(), 0);
+
+    try {
+      const init = new G.ENetClientConnectionInitializer().$ctor_ENetClientConnectionInitializer(2, 'loopback', port);
+      const joinFlow = new G.JoinFlow().$ctor_JoinFlow();
+      const sceneTree = G.$.ext('Godot.Engine').GetMainLoop();
+      const joinRes = await joinFlow.Begin(init, sceneTree);
+      clientNet = joinFlow.NetService;
+      expect(joinRes.joinResponse).toBeTruthy();
+      expect(Array.from(hostLobby.Players).length).toBe(2);
+    } finally {
+      (globalThis as any).requestAnimationFrame = origRaf;
+      G.stopActiveNetService(false);
+      try { hostLobby.CleanUp(true); } catch {}
+      try { hostNet.Disconnect(0, true); } catch {}
+      try { clientNet?.Disconnect(0, true); } catch {}
+    }
+  });
 });

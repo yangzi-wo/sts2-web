@@ -22,11 +22,13 @@ export function setPendingInviteRoomCode(code: string) {
 }
 
 function formatRelayError(err: any): string {
-  const msg = String(err?.message || err || '');
+  const msg = String(err?.Message || err?.message || err || '');
   if (msg.includes('ROOM_NOT_FOUND')) return t('未找到该房间，或房主已离开', 'Room not found or host offline');
-  if (msg.includes('ROOM_FULL')) return t('该房间人数已满', 'Room is full');
+  if (msg.includes('ROOM_FULL') || msg.includes('LobbyFull')) return t('该房间人数已满', 'Room is full');
   if (msg.includes('ROOM_TAKEN')) return t('房间号冲突，请重试创建', 'Room code already taken, please retry');
-  if (msg.includes('CONNECT_TIMEOUT')) return t('连接联机服务器超时，请检查网络', 'Connection timed out');
+  if (msg.includes('Version mismatch') || msg.includes('hash mismatch')) return t('双方网页版本不一致，请房主和队员都按 Ctrl+F5 强制刷新网页后重试', 'Version mismatch: both players please hard-refresh (Ctrl+F5) and retry');
+  if (msg.includes('RunInProgress')) return t('该房间已经出发开始游戏了', 'This room has already started the run');
+  if (msg.includes('Could not connect') || msg.includes('CONNECT_TIMEOUT')) return t('连接房主超时，请确认房主页面未关闭（建议双方按 Ctrl+F5 刷新到最新版后重新建房）', 'Timed out waiting for host response (both players please refresh to latest build and recreate room)');
   return t(`连接失败：${msg}`, `Connection failed: ${msg}`);
 }
 

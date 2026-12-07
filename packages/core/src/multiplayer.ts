@@ -145,7 +145,11 @@ function installENetTransport() {
     };
 
     ws.binaryType = 'arraybuffer';
-    ws.onmessage = (ev) => handleRawMessage(ev.data);
+    ws.onmessage = (ev) => {
+      handleRawMessage(ev.data);
+      // Immediately pump activeNetService in a microtask so background/minimized host tabs respond in <1ms without waiting for rAF
+      queueMicrotask(() => { try { activeNetService?.Update?.(); } catch {} });
+    };
     ws.onclose = () => {
       for (const [, peer] of conn._peers) {
         if (peer._state !== PEER_DISCONNECTED) {
@@ -202,7 +206,11 @@ function installENetTransport() {
     };
 
     ws.binaryType = 'arraybuffer';
-    ws.onmessage = (ev) => handleRawMessage(ev.data);
+    ws.onmessage = (ev) => {
+      handleRawMessage(ev.data);
+      // Immediately pump activeNetService in a microtask so background/minimized host tabs respond in <1ms without waiting for rAF
+      queueMicrotask(() => { try { activeNetService?.Update?.(); } catch {} });
+    };
     ws.onclose = () => {
       if (hostPeer._state !== PEER_DISCONNECTED) {
         hostPeer._state = PEER_DISCONNECTED;
@@ -446,15 +454,16 @@ function connectRelaySocket(urls: string[], expectedRole: 'host' | 'client'): Pr
   })();
 }
 
-// Active session ticker: drives NetHostGameService.Update() / NetClientGameService.Update() every frame
+// Active session ticker: drives NetHostGameService.Update() / NetClientGameService.Update() every frame + background timer
 let activeNetService: any = null;
 let stopFrameTicker: (() => void) | null = null;
+let bgPumpTimer: any = null;
 let keepaliveTimer: any = null;
 
 export function bindActiveNetService(netService: any, ws?: WebSocket | null) {
   stopActiveNetService(false);
   activeNetService = netService;
-  stopFrameTicker = onFrame(() => {
+  const pumpOnce = () => {
     if (!activeNetService) return false;
     try {
       activeNetService.Update?.();
@@ -462,7 +471,10 @@ export function bindActiveNetService(netService: any, ws?: WebSocket | null) {
       console.warn('[mp] NetService.Update error:', e);
     }
     return true;
-  });
+  };
+  stopFrameTicker = onFrame(pumpOnce);
+  // Secondary timer ensures Update() still ticks even when the browser throttles or pauses rAF in background tabs
+  bgPumpTimer = setInterval(pumpOnce, 50);
   if (ws) {
     keepaliveTimer = setInterval(() => {
       if (ws.readyState === WebSocket.OPEN) {
@@ -476,6 +488,10 @@ export function stopActiveNetService(disconnect = true) {
   if (keepaliveTimer) {
     clearInterval(keepaliveTimer);
     keepaliveTimer = null;
+  }
+  if (bgPumpTimer) {
+    clearInterval(bgPumpTimer);
+    bgPumpTimer = null;
   }
   if (stopFrameTicker) {
     stopFrameTicker();
