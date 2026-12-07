@@ -37,7 +37,17 @@ export function TreasureScreen({ view }: { view: TreasureView }) {
         <div class="relic-collection" ref={coll}>
           {view.empty
             ? <div class="treasure-empty">{loc('gameplay_ui', 'TREASURE_EMPTY')}</div>
-            : view.holderShown && <RelicHolder view={view} el={holder} />}
+            : view.holderShown && (
+                view.relics.length > 1
+                  ? (
+                      <div style={{ position: 'absolute', left: '50%', top: '357px', transform: 'translateX(-50%)', display: 'flex', gap: '48px', alignItems: 'center' }} ref={holder}>
+                        {view.relics.map((rel, idx) => (
+                          <MultiRelicHolder key={idx} view={view} relic={rel} index={idx} />
+                        ))}
+                      </div>
+                    )
+                  : <RelicHolder view={view} el={holder} />
+              )}
         </div>
       )}
       {view.banner && <CommonBanner text={loc('gameplay_ui', 'TREASURE_BANNER')} out={view.banner === 'out'} />}
@@ -84,6 +94,38 @@ function RelicHolder({ view, el }: { view: TreasureView; el: { current: HTMLDivE
       onPointerLeave={() => { setSt(''); setTip(null); }}
       onPointerDown={(e) => { if (e.button === 0 && enabled) { setSt('press'); playOneShot('event:/sfx/ui/clicks/ui_click'); } }}
       onPointerUp={(e) => { if (e.button === 0 && st === 'press') { setSt('hover'); setTip(null); view.pick(); } }}>
+      <div class="rh-relic" style={{ scale: String(scale / 2), transition: t }}>
+        <div class="relic-outline" style={frameStyle(frameByName('relic_outline_atlas', id), 120, 120)} />
+        <div style={frameStyle(atlasFrame(safe(() => relic.IconPath, '')) ?? frameByName('relic_atlas', id), 120, 120)} />
+      </div>
+    </div>
+  );
+}
+
+function MultiRelicHolder({ view, relic, index }: { view: TreasureView; relic: any; index: number }) {
+  const [st, setSt] = useState<'' | 'hover' | 'press'>('');
+  const id = String(safe(() => relic.Id.Entry, '')).toLowerCase();
+  const selected = view.pickedIdx === index;
+  const scale = st === 'hover' ? 2.1 : st === 'press' ? 1.9 : selected ? 2.08 : 2;
+  const t = st === 'hover' ? 'scale .05s linear' : `scale .4s ${EXPO_OUT}`;
+  const enabled = view.clickable && !view.selectionOff;
+  return (
+    <div
+      style={{
+        width: '204px', height: '204px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: enabled ? 'pointer' : 'default',
+        borderRadius: '24px', border: selected ? '2px solid rgba(239,200,81,0.9)' : '2px solid transparent',
+        boxShadow: selected ? '0 0 24px rgba(239,200,81,0.45)' : 'none', position: 'relative',
+      }}
+      onPointerEnter={(e) => {
+        if (!view.clickable) return;
+        setSt('hover');
+        playOneShot('event:/sfx/ui/clicks/ui_hover');
+        const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+        setTips(hoverTipsOf(relic), { kind: 'relic', rect: [r.left, r.top, 120, 120] });
+      }}
+      onPointerLeave={() => { setSt(''); setTip(null); }}
+      onPointerDown={(e) => { if (e.button === 0 && enabled) { setSt('press'); playOneShot('event:/sfx/ui/clicks/ui_click'); } }}
+      onPointerUp={(e) => { if (e.button === 0 && st === 'press') { setSt('hover'); setTip(null); view.pick(index); } }}>
       <div class="rh-relic" style={{ scale: String(scale / 2), transition: t }}>
         <div class="relic-outline" style={frameStyle(frameByName('relic_outline_atlas', id), 120, 120)} />
         <div style={frameStyle(atlasFrame(safe(() => relic.IconPath, '')) ?? frameByName('relic_atlas', id), 120, 120)} />

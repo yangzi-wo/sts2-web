@@ -1,7 +1,7 @@
 // Bridge: web implementations of the Godot scene nodes the rule layer talks to (NRun, rooms, screens, selectors).
 // Each view extends the generated stub so every member we do not implement stays an inert default.
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { G, $, N, list } from './game';
+import { G, $, N, list, getLocalPlayer } from './game';
 import * as audio from './audio';
 import { ui, invalidate, pushOverlay, popOverlay, hideBackstop, showBackstop } from './store';
 import { loc, locv } from './i18n';
@@ -1044,6 +1044,8 @@ export class TreasureView extends NTreasureRoom {
   collection = false;
   empty = false;
   relic: any = null;
+  relics: any[] = [];
+  pickedIdx: number | null = null;
   holderShown = false;
   clickable = false;
   claimed = false;
@@ -1099,6 +1101,8 @@ export class TreasureView extends NTreasureRoom {
       return;
     }
     this.relic = relics[0];
+    this.relics = relics;
+    this.pickedIdx = null;
     this.holderShown = true;
     this.fx.HolderY = 150;
     this.fx.HolderV = 0;
@@ -1120,11 +1124,13 @@ export class TreasureView extends NTreasureRoom {
   }
   selectionOff = false;
   /** PickRelic: clicks in the first 200 ms after opening are ignored. */
-  pick() {
+  pick(index = 0) {
     if (!this.clickable || this.selectionOff || performance.now() - this.openedAt <= 200) return;
-    G.RunManager.Instance.TreasureRoomRelicSynchronizer.PickRelicLocally(0);
+    this.pickedIdx = index;
+    invalidate();
+    G.RunManager.Instance.TreasureRoomRelicSynchronizer.PickRelicLocally(index);
   }
-  /** AnimateRelicAwards (single player: no hands): obtain, the top-bar relic flies from the holder, the holder hides. */
+  /** AnimateRelicAwards (single & multiplayer): obtain, the top-bar relic flies from the holder, the holder hides. */
   private onAwarded(results: any) {
     const sync = G.RunManager.Instance.TreasureRoomRelicSynchronizer;
     sync.RelicsAwarded = $.dremove(sync.RelicsAwarded, this.awarded);
@@ -1133,9 +1139,9 @@ export class TreasureView extends NTreasureRoom {
       const relic = r.relic.ToMutable();
       G.TaskHelper.RunSafely(G.RelicCmd.Obtain$3(relic, r.player, -1));
       if (G.LocalContext.IsMe$Player(r.player)) NRun.Instance.GlobalUi.RelicInventory.AnimateRelic(relic, new $.Vector2(858, 357 + this.fx.HolderY), new $.Vector2(1, 1));
-      if (list(this.runState.Players).length === 1) this.holderShown = false;
       for (const p of list(r.player.RunState.Players)) if (p !== r.player) p.RelicGrabBag.MoveToFallback(r.relic);
     }
+    this.holderShown = false;
     this.done?.TrySetResult();
     invalidate();
   }
@@ -1552,6 +1558,7 @@ class DebugAudioView extends NDebugAudioManager {
   SetSfxAudioVolume() {}
 }
 class GameView extends NGame {
+  DebugSeedOverride: string | null = null;
   Transition = transitionView;
   ReturnToMainMenu() { import('./flow').then((f) => f.toMenu()); return $.Task.CompletedTask; }
   ReturnToMainMenuAfterRun() { return this.ReturnToMainMenu(); }
@@ -1940,7 +1947,7 @@ export function installBridge() {
       const num = deathAnimRemaining();
       if (room.RoomType === G.RoomType.Boss) await G.Cmd.CustomScaledWait(num * 0.5, num + 1);
       else await G.Cmd.CustomScaledWait(0.5, num + 1);
-      const me = room.CombatState?.Players?.[0] ?? G.RunManager.Instance.State.Players[0];
+      const me = getLocalPlayer(room.CombatState) ?? getLocalPlayer(G.RunManager.Instance.State);
       await G.RewardsCmd.OfferForRoomEnd(me, room);
     };
     run().catch((e) => console.error(e));

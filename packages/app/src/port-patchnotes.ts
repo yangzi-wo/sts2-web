@@ -1,6 +1,15 @@
 /** Web port updates, newest first. Add both languages here; original game notes remain in assets/patch_notes. */
 export const portPatchNotes: { date: string; eng: string; zhs: string }[] = [
   {
+    date: '2026_12_07',
+    eng: `[gold][b]Multiplayer Co-op[/b][/gold]
+• Enabled 2–4 player online co-op in the main menu: host a room to get a 6-character room code or invite link, or enter a friend's room code to climb the Spire together.
+• Online multiplayer sessions run independently without overwriting your local singleplayer run save.`,
+    zhs: `[gold][b]多人联机模式[/b][/gold]
+• 主菜单正式开放 2–4 人在线联机合作：支持一键创建房间生成 6 位房间码与邀请链接，或输入好友房间码组队共闯尖塔。
+• 在线多人对局独立运行，不会覆盖或影响你浏览器本地的单人游戏存档。`,
+  },
+  {
     date: '2026_10_08',
     eng: `[gold][b]Main menu[/b][/gold]
 • Added a prominent notice that the game will be taken offline soon due to copyright issues, reminding players to manage their progress.

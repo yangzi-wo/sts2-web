@@ -2,7 +2,7 @@
 // timer and the Map / Deck / Settings buttons; NRelicInventory under it; NPotionPopup. Fixed positions from the scene.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { G, $, N, list } from '../game';
+import { G, $, N, list, getLocalPlayer } from '../game';
 import { ui, invalidate, acquired } from '../store';
 import { atlasFrame, frameByName, frameStyle, frameUrl, imageUrl } from '../assets';
 import { setTip, setTips, hoverTipsOf, tipBlock, pinTips } from './tooltip';
@@ -416,7 +416,7 @@ function usePotionBelt(me: any) {
 // ------------------------------------------------------------------ the bar
 export function TopBar({ rs }: { rs: any }) {
   useEffect(() => { const h = setInterval(() => { if (timerShown()) invalidate(); }, 1000); return () => clearInterval(h); }, []);
-  const me = rs.Players[0];
+  const me = getLocalPlayer(rs);
   const buttons = N('NRun').Instance?.GlobalUi.TopBar;
   const c = me.Creature;
   const gold = useGoldLabel(me);
@@ -521,6 +521,28 @@ export function TopBar({ rs }: { rs: any }) {
         </div>
       </div>
       <RelicBar me={me} />
+      {list(rs.Players).length > 1 && (
+        <div style={{ position: 'absolute', right: '24px', top: '92px', display: 'flex', flexDirection: 'column', gap: '8px', pointerEvents: 'none', zIndex: 12 }}>
+          {list(rs.Players).filter((p: any) => p !== me).map((ally: any) => {
+            const allyId = String(safe(() => ally.Character.Id.Entry, 'ironclad')).toLowerCase();
+            const ac = ally.Creature;
+            return (
+              <div
+                key={ally.NetId}
+                style={{
+                  display: 'flex', alignItems: 'center', gap: '10px', padding: '6px 14px', borderRadius: '999px',
+                  background: 'rgba(12, 15, 24, 0.78)', border: '1px solid rgba(239, 200, 81, 0.35)', color: '#fff6e2',
+                  fontFamily: 'Kreon, serif', fontSize: '20px', fontWeight: 700, boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
+                }}
+              >
+                <img src={imageUrl(`images/ui/top_panel/character_icon_${allyId}.png`) ?? ''} style={{ width: '28px', height: '28px' }} />
+                <span style={{ color: '#ff7b86' }}>{ac?.CurrentHp ?? 0}/{ac?.MaxHp ?? 0} HP</span>
+                <span style={{ color: '#efc851' }}>· {ally.Gold ?? 0}G</span>
+              </div>
+            );
+          })}
+        </div>
+      )}
       {ui.potionMenu && slots.includes(ui.potionMenu) && <PotionPopup p={ui.potionMenu} i={slots.indexOf(ui.potionMenu)} me={me} />}
     </>
   );

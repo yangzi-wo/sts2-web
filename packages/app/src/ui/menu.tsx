@@ -23,6 +23,7 @@ import { hsvFilter, tint } from '../filters';
 import { SettingsScreen } from './settings';
 import { CompendiumSubmenu } from './compendium-menu';
 import { CharSelect } from './charselect';
+import { MultiplayerScreen, setPendingInviteRoomCode } from './multiplayer';
 import { transitionView } from './transition';
 import { showEarlyAccessDisclaimer, showAboutDialog, showQQGroupDialog } from './disclaimer';
 import { openFeedback } from './feedback';
@@ -67,6 +68,14 @@ export function MainMenu() {
     setMenuBlur(bs.K); setLogoAlpha(bs.LogoA);
     void transitionView.FadeIn(3);
     showEarlyAccessDisclaimer();
+    const roomParam = new URLSearchParams(window.location.search).get('room');
+    if (roomParam) {
+      const u = new URL(window.location.href);
+      u.searchParams.delete('room');
+      window.history.replaceState(null, '', u);
+      setPendingInviteRoomCode(roomParam);
+      if (!ui.menuStack.includes('multiplayer')) pushMenu('multiplayer');
+    }
   }, [menuGen]);
   const top = ui.menuStack[ui.menuStack.length - 1];
   return (
@@ -83,6 +92,7 @@ export function MainMenu() {
       )}
       {top === 'singleplayer' && <SingleplayerSubmenu />}
       {top === 'charselect' && <CharSelect />}
+      {top === 'multiplayer' && <MultiplayerScreen />}
       {top === 'settings' && <SettingsScreen inRun={false} onBack={popMenu} />}
       {/* NSubmenuStack.Push hides the compendium while one of its screens (ui.subscreen) is up */}
       {top === 'compendium' && !ui.subscreen && <CompendiumSubmenu onBack={popMenu} />}
@@ -123,7 +133,7 @@ function MainMenuTextButtons() {
       // SingleplayerButtonPressed: the first run goes straight to character select
       { key: 'SINGLE_PLAYER', enabled: !forced, onClick: () => pushMenu(safe(() => sm.Progress.NumberOfRuns, 0) > 0 ? 'singleplayer' : 'charselect') },
     ]),
-    { key: 'MULTIPLAYER', enabled: false, onClick: () => {} },
+    { key: 'MULTIPLAYER', enabled: !forced, onClick: () => pushMenu('multiplayer') },
     ...(timeline !== null ? [{ key: 'TIMELINE', enabled: timeline, dot, onClick: openTimeline }] : []),
     { key: 'SETTINGS', enabled: true, onClick: () => pushMenu('settings') },
     ...(compendium ? [{ key: 'COMPENDIUM', enabled: !forced, onClick: () => pushMenu('compendium') }] : []),

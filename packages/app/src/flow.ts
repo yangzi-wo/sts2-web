@@ -84,11 +84,22 @@ export async function continueRun() {
   invalidate();
   await transitionView.FadeIn();
 }
+export async function startMultiplayerRun(opts: { lobby: any; seed: string; acts: any[]; modifiers: any[] }) {
+  resetUi();
+  ui.menuStack = [];
+  await G.launchMultiplayerRunFromLobby({
+    ...opts,
+    attach: (rs: any) => { run = rs; attachRun(rs); },
+  });
+  invalidate();
+}
+
 export function abandonRun() { G.abandonSavedRun(); invalidate(); }
 /** NGame.ReturnToMainMenu: fade to black, clean up the run, load the main menu (which fades itself in). */
 export async function toMenu() {
   await transitionView.FadeOut();
   try { G.RunManager.Instance.CleanUp(true); } catch (e) { console.warn(e); }
+  try { G.stopActiveNetService?.(true); } catch (e) { console.warn(e); }
   run = null;
   ui.screen = 'menu';
   ui.room = null;

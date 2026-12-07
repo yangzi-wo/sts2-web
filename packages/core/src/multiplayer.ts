@@ -1,0 +1,616 @@
+// Web multiplayer transport (WebSocket + in-memory loopback backing Godot.ENetConnection / Godot.ENetPacketPeer)
+// and StartRunLobby / JoinFlow / RunManager multiplayer session helpers.
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import * as G from './gen/sts2';
+import './overrides';
+import { ext, stubOf } from './rt/core';
+import { onFrame } from './rt/tween';
+
+const g = G as any;
+
+const EVENT_CONNECT = 1;
+const EVENT_DISCONNECT = 2;
+const EVENT_RECEIVE = 3;
+
+const PEER_DISCONNECTED = 0;
+const PEER_CONNECTING = 1;
+const PEER_CONNECTED = 5;
+
+const wrapVariant = (v: any) => ({ As: () => v });
+
+interface QueuedEvent {
+  type: number;
+  peer: any;
+  channel: number;
+  packet?: number[];
+}
+
+// ------------------------------------------------------------------ In-memory loopback bus (for headless tests)
+interface LoopbackRoom {
+  hostConn: any;
+  nextPeerId: number;
+  clients: Map<number, { clientConn: any; clientPeerOnClient: any; clientPeerOnHost: any }>;
+}
+const loopbackRooms = new Map<number, LoopbackRoom>();
+
+// ------------------------------------------------------------------ Pre-opened WebSocket handoff
+interface PreOpenedSocket {
+  ws: WebSocket;
+  role: 'host' | 'client';
+  assignedPeerId: number;
+  bufferedMessages: (string | ArrayBuffer)[];
+}
+const pendingSockets = new Map<string, PreOpenedSocket>();
+
+function createPeerInstance(peerId: number, initialState: number, sendFn: (channel: number, bytes: number[]) => number, closeFn: () => void) {
+  const PeerCls = stubOf('Godot.ENetPacketPeer') as any;
+  const peer = PeerCls ? new PeerCls() : {};
+  peer._peerId = peerId;
+  peer._state = initialState;
+  peer._currentPacket = [] as number[];
+  peer._sendFn = sendFn;
+  peer._closeFn = closeFn;
+  return peer;
+}
+
+function installENetTransport() {
+  const ENetConn = stubOf('Godot.ENetConnection') as any;
+  const ENetPeer = stubOf('Godot.ENetPacketPeer') as any;
+  if (!ENetConn || !ENetPeer || ENetConn.$webTransportInstalled) return;
+  ENetConn.$webTransportInstalled = true;
+
+  ENetPeer.prototype.GetState = function () { return this._state ?? PEER_DISCONNECTED; };
+  ENetPeer.prototype.IsActive = function () { return (this._state ?? PEER_DISCONNECTED) === PEER_CONNECTED; };
+  ENetPeer.prototype.GetPacket = function () { return this._currentPacket ?? []; };
+  ENetPeer.prototype.GetPacketError = function () { return 0; };
+  ENetPeer.prototype.SetTimeout = function () {};
+  ENetPeer.prototype.Send = function (channel: number, packetBytes: number[]) {
+    if (this._state !== PEER_CONNECTED || !this._sendFn) return 1;
+    return this._sendFn(channel, packetBytes);
+  };
+  const disconnectPeer = function (this: any) {
+    if (this._state === PEER_DISCONNECTED) return;
+    this._state = PEER_DISCONNECTED;
+    this._closeFn?.();
+  };
+  ENetPeer.prototype.PeerDisconnect = disconnectPeer;
+  ENetPeer.prototype.PeerDisconnectLater = disconnectPeer;
+  ENetPeer.prototype.PeerDisconnectNow = disconnectPeer;
+  ENetPeer.prototype.Reset = disconnectPeer;
+
+  // Bind a pre-opened WebSocket to an ENetConnection instance
+  const attachWebSocketHost = (conn: any, pre: PreOpenedSocket) => {
+    const ws = pre.ws;
+    conn._ws = ws;
+    conn._peers = new Map<number, any>();
+
+    const sendFrame = (targetPeerId: number, channel: number, bytes: number[]) => {
+      if (ws.readyState !== WebSocket.OPEN) return 1;
+      const frame = new Uint8Array(5 + bytes.length);
+      frame[0] = (targetPeerId >> 8) & 0xff;
+      frame[1] = targetPeerId & 0xff;
+      frame[2] = 0;
+      frame[3] = 1; // host peerId = 1
+      frame[4] = channel & 0xff;
+      for (let i = 0; i < bytes.length; i++) frame[5 + i] = bytes[i] & 0xff;
+      ws.send(frame);
+      return 0;
+    };
+
+    const handleRawMessage = (data: string | ArrayBuffer) => {
+      if (typeof data === 'string') {
+        try {
+          const msg = JSON.parse(data);
+          if (msg.type === 'peer_connect' && msg.peerId) {
+            const pid = Number(msg.peerId);
+            if (conn._peers.has(pid)) return;
+            const peer = createPeerInstance(
+              pid,
+              PEER_CONNECTED,
+              (ch, b) => sendFrame(pid, ch, b),
+              () => {
+                try { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'kick', peerId: pid })); } catch {}
+              }
+            );
+            conn._peers.set(pid, peer);
+            conn._queue.push({ type: EVENT_CONNECT, peer, channel: 0 });
+          } else if (msg.type === 'peer_disconnect' && msg.peerId) {
+            const pid = Number(msg.peerId);
+            const peer = conn._peers.get(pid);
+            if (peer) {
+              conn._peers.delete(pid);
+              peer._state = PEER_DISCONNECTED;
+              conn._queue.push({ type: EVENT_DISCONNECT, peer, channel: 0 });
+            }
+          }
+        } catch {}
+        return;
+      }
+      const buf = new Uint8Array(data);
+      if (buf.byteLength < 5) return;
+      const senderId = (buf[2] << 8) | buf[3];
+      const channel = buf[4];
+      let peer = conn._peers.get(senderId);
+      if (!peer) {
+        peer = createPeerInstance(
+          senderId,
+          PEER_CONNECTED,
+          (ch, b) => sendFrame(senderId, ch, b),
+          () => { try { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'kick', peerId: senderId })); } catch {} }
+        );
+        conn._peers.set(senderId, peer);
+        conn._queue.push({ type: EVENT_CONNECT, peer, channel: 0 });
+      }
+      conn._queue.push({ type: EVENT_RECEIVE, peer, channel, packet: Array.from(buf.subarray(5)) });
+    };
+
+    ws.binaryType = 'arraybuffer';
+    ws.onmessage = (ev) => handleRawMessage(ev.data);
+    ws.onclose = () => {
+      for (const [, peer] of conn._peers) {
+        if (peer._state !== PEER_DISCONNECTED) {
+          peer._state = PEER_DISCONNECTED;
+          conn._queue.push({ type: EVENT_DISCONNECT, peer, channel: 0 });
+        }
+      }
+      conn._peers.clear();
+    };
+    for (const m of pre.bufferedMessages.splice(0)) handleRawMessage(m);
+  };
+
+  const attachWebSocketClient = (conn: any, pre: PreOpenedSocket) => {
+    const ws = pre.ws;
+    conn._ws = ws;
+    const myPeerId = pre.assignedPeerId;
+    const hostPeer = createPeerInstance(
+      1,
+      PEER_CONNECTED,
+      (channel, bytes) => {
+        if (ws.readyState !== WebSocket.OPEN) return 1;
+        const frame = new Uint8Array(5 + bytes.length);
+        frame[0] = 0;
+        frame[1] = 1; // target = host (1)
+        frame[2] = (myPeerId >> 8) & 0xff;
+        frame[3] = myPeerId & 0xff;
+        frame[4] = channel & 0xff;
+        for (let i = 0; i < bytes.length; i++) frame[5 + i] = bytes[i] & 0xff;
+        ws.send(frame);
+        return 0;
+      },
+      () => { try { ws.close(1000, 'Client left'); } catch {} }
+    );
+    conn._hostPeer = hostPeer;
+    conn._queue.push({ type: EVENT_CONNECT, peer: hostPeer, channel: 0 });
+
+    const handleRawMessage = (data: string | ArrayBuffer) => {
+      if (typeof data === 'string') {
+        try {
+          const msg = JSON.parse(data);
+          if (msg.type === 'host_disconnect') {
+            if (hostPeer._state !== PEER_DISCONNECTED) {
+              hostPeer._state = PEER_DISCONNECTED;
+              conn._queue.push({ type: EVENT_DISCONNECT, peer: hostPeer, channel: 0 });
+            }
+          }
+        } catch {}
+        return;
+      }
+      const buf = new Uint8Array(data);
+      if (buf.byteLength < 5) return;
+      const channel = buf[4];
+      conn._queue.push({ type: EVENT_RECEIVE, peer: hostPeer, channel, packet: Array.from(buf.subarray(5)) });
+    };
+
+    ws.binaryType = 'arraybuffer';
+    ws.onmessage = (ev) => handleRawMessage(ev.data);
+    ws.onclose = () => {
+      if (hostPeer._state !== PEER_DISCONNECTED) {
+        hostPeer._state = PEER_DISCONNECTED;
+        conn._queue.push({ type: EVENT_DISCONNECT, peer: hostPeer, channel: 0 });
+      }
+    };
+    for (const m of pre.bufferedMessages.splice(0)) handleRawMessage(m);
+    return hostPeer;
+  };
+
+  ENetConn.prototype._ensureQueue = function () {
+    if (!this._queue) this._queue = [] as QueuedEvent[];
+  };
+
+  ENetConn.prototype.CreateHost = function () {
+    this._ensureQueue();
+    return 0;
+  };
+
+  ENetConn.prototype.CreateHostBound = function (_bindAddr: string, bindPort: number) {
+    this._ensureQueue();
+    const tokenKey = `host:${bindPort}`;
+    const pre = pendingSockets.get(tokenKey);
+    if (pre) {
+      pendingSockets.delete(tokenKey);
+      attachWebSocketHost(this, pre);
+      return 0;
+    }
+    // Fallback: in-memory loopback host on bindPort (used by headless Vitest tests)
+    this._loopbackPort = bindPort;
+    loopbackRooms.set(bindPort, { hostConn: this, nextPeerId: 2, clients: new Map() });
+    return 0;
+  };
+
+  ENetConn.prototype.ConnectToHost = function (address: string, port: number) {
+    this._ensureQueue();
+    const tokenKey = `client:${address}:${port}`;
+    const pre = pendingSockets.get(tokenKey);
+    if (pre) {
+      pendingSockets.delete(tokenKey);
+      return attachWebSocketClient(this, pre);
+    }
+    // Loopback client
+    const room = loopbackRooms.get(port);
+    if (!room) {
+      return createPeerInstance(1, PEER_DISCONNECTED, () => 1, () => {});
+    }
+    const pid = room.nextPeerId++;
+    let clientPeerOnHost: any = null;
+    const clientPeerOnClient = createPeerInstance(
+      1,
+      PEER_CONNECTED,
+      (channel, bytes) => {
+        if (!room.clients.has(pid)) return 1;
+        const copy = bytes.slice();
+        queueMicrotask(() => {
+          if (clientPeerOnHost._state === PEER_CONNECTED) {
+            room.hostConn._queue.push({ type: EVENT_RECEIVE, peer: clientPeerOnHost, channel, packet: copy });
+          }
+        });
+        return 0;
+      },
+      () => {
+        if (!room.clients.has(pid)) return;
+        room.clients.delete(pid);
+        if (clientPeerOnHost._state !== PEER_DISCONNECTED) {
+          clientPeerOnHost._state = PEER_DISCONNECTED;
+          room.hostConn._queue.push({ type: EVENT_DISCONNECT, peer: clientPeerOnHost, channel: 0 });
+        }
+      }
+    );
+    clientPeerOnHost = createPeerInstance(
+      pid,
+      PEER_CONNECTED,
+      (channel, bytes) => {
+        if (!room.clients.has(pid)) return 1;
+        const copy = bytes.slice();
+        queueMicrotask(() => {
+          if (clientPeerOnClient._state === PEER_CONNECTED) {
+            this._queue.push({ type: EVENT_RECEIVE, peer: clientPeerOnClient, channel, packet: copy });
+          }
+        });
+        return 0;
+      },
+      () => {
+        if (!room.clients.has(pid)) return;
+        room.clients.delete(pid);
+        if (clientPeerOnClient._state !== PEER_DISCONNECTED) {
+          clientPeerOnClient._state = PEER_DISCONNECTED;
+          this._queue.push({ type: EVENT_DISCONNECT, peer: clientPeerOnClient, channel: 0 });
+        }
+      }
+    );
+    room.clients.set(pid, { clientConn: this, clientPeerOnClient, clientPeerOnHost });
+    this._queue.push({ type: EVENT_CONNECT, peer: clientPeerOnClient, channel: 0 });
+    room.hostConn._queue.push({ type: EVENT_CONNECT, peer: clientPeerOnHost, channel: 0 });
+    return clientPeerOnClient;
+  };
+
+  ENetConn.prototype.Service = function () {
+    this._ensureQueue();
+    if (!this._queue.length) return null;
+    const ev: QueuedEvent = this._queue.shift()!;
+    if (ev.type === EVENT_RECEIVE && ev.peer) {
+      ev.peer._currentPacket = ev.packet ?? [];
+    }
+    return [wrapVariant(ev.type), wrapVariant(ev.peer), wrapVariant(0), wrapVariant(ev.channel)];
+  };
+
+  ENetConn.prototype.Flush = function () {};
+
+  ENetConn.prototype.Destroy = function () {
+    if (this._ws) {
+      try { this._ws.close(1000, 'Connection destroyed'); } catch {}
+      this._ws = null;
+    }
+    if (this._loopbackPort != null) {
+      const room = loopbackRooms.get(this._loopbackPort);
+      if (room && room.hostConn === this) {
+        for (const [, c] of room.clients) {
+          c.clientPeerOnClient._state = PEER_DISCONNECTED;
+          c.clientConn._queue.push({ type: EVENT_DISCONNECT, peer: c.clientPeerOnClient, channel: 0 });
+        }
+        loopbackRooms.delete(this._loopbackPort);
+      }
+      this._loopbackPort = null;
+    }
+    if (this._queue) this._queue.length = 0;
+  };
+}
+
+installENetTransport();
+
+// ------------------------------------------------------------------ High-level WebSocket Relay Session API
+const DEFAULT_PRIMARY_RELAY = 'wss://sts2.yangziqwq.org/mp';
+const DEFAULT_FALLBACK_RELAY = 'wss://sts2-mp-relay.yzi606999.workers.dev';
+
+export function resolveRelayEndpoints(roomCode: string, role: 'host' | 'client', maxPlayers = 4): string[] {
+  const code = encodeURIComponent(roomCode.trim().toUpperCase());
+  const qs = `role=${role}&max=${maxPlayers}`;
+  const custom = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('relay') : null;
+  if (custom) return [`${custom.replace(/\/+$/, '')}/room/${code}?${qs}`];
+
+  if (typeof window !== 'undefined') {
+    const h = window.location.hostname.toLowerCase();
+    if (h === 'sts2.yangziqwq.org') {
+      return [
+        `wss://sts2.yangziqwq.org/mp/room/${code}?${qs}`,
+        `${DEFAULT_FALLBACK_RELAY}/room/${code}?${qs}`,
+      ];
+    }
+  }
+  return [
+    `${DEFAULT_PRIMARY_RELAY}/room/${code}?${qs}`,
+    `${DEFAULT_FALLBACK_RELAY}/room/${code}?${qs}`,
+  ];
+}
+
+export function generateRoomCode(len = 6): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // unambiguous chars
+  let out = '';
+  const buf = new Uint8Array(len);
+  crypto.getRandomValues(buf);
+  for (let i = 0; i < len; i++) out += alphabet[buf[i] % alphabet.length];
+  return out;
+}
+
+function connectRelaySocket(urls: string[], expectedRole: 'host' | 'client'): Promise<PreOpenedSocket> {
+  const tryOne = (url: string) =>
+    new Promise<PreOpenedSocket>((resolve, reject) => {
+      let settled = false;
+      const buffered: (string | ArrayBuffer)[] = [];
+      const ws = new WebSocket(url);
+      ws.binaryType = 'arraybuffer';
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { ws.close(); } catch {}
+        reject(new Error('CONNECT_TIMEOUT'));
+      }, 7000);
+
+      ws.onmessage = (ev) => {
+        if (settled) {
+          buffered.push(ev.data);
+          return;
+        }
+        if (typeof ev.data === 'string') {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === 'error') {
+              settled = true;
+              clearTimeout(timer);
+              try { ws.close(); } catch {}
+              reject(new Error(msg.code || msg.message || 'RELAY_ERROR'));
+              return;
+            }
+            if (expectedRole === 'host' && msg.type === 'host_ready') {
+              settled = true;
+              clearTimeout(timer);
+              resolve({ ws, role: 'host', assignedPeerId: 1, bufferedMessages: buffered });
+              return;
+            }
+            if (expectedRole === 'client' && msg.type === 'welcome' && msg.peerId) {
+              settled = true;
+              clearTimeout(timer);
+              resolve({ ws, role: 'client', assignedPeerId: Number(msg.peerId), bufferedMessages: buffered });
+              return;
+            }
+          } catch {}
+        }
+        buffered.push(ev.data);
+      };
+
+      ws.onerror = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error('WEBSOCKET_ERROR'));
+      };
+
+      ws.onclose = (ev) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new Error(ev.reason || `CLOSED_${ev.code}`));
+      };
+    });
+
+  return (async () => {
+    let lastErr: any = null;
+    for (const u of urls) {
+      try {
+        return await tryOne(u);
+      } catch (err: any) {
+        lastErr = err;
+        // Room-level logical rejections should not retry fallback endpoint
+        if (['ROOM_NOT_FOUND', 'ROOM_FULL', 'ROOM_TAKEN'].includes(err?.message)) throw err;
+      }
+    }
+    throw lastErr || new Error('CONNECT_FAILED');
+  })();
+}
+
+// Active session ticker: drives NetHostGameService.Update() / NetClientGameService.Update() every frame
+let activeNetService: any = null;
+let stopFrameTicker: (() => void) | null = null;
+let keepaliveTimer: any = null;
+
+export function bindActiveNetService(netService: any, ws?: WebSocket | null) {
+  stopActiveNetService(false);
+  activeNetService = netService;
+  stopFrameTicker = onFrame(() => {
+    if (!activeNetService) return false;
+    try {
+      activeNetService.Update?.();
+    } catch (e) {
+      console.warn('[mp] NetService.Update error:', e);
+    }
+    return true;
+  });
+  if (ws) {
+    keepaliveTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify({ type: 'ping', t: Date.now() })); } catch {}
+      }
+    }, 20000);
+  }
+}
+
+export function stopActiveNetService(disconnect = true) {
+  if (keepaliveTimer) {
+    clearInterval(keepaliveTimer);
+    keepaliveTimer = null;
+  }
+  if (stopFrameTicker) {
+    stopFrameTicker();
+    stopFrameTicker = null;
+  }
+  if (activeNetService && disconnect) {
+    try {
+      activeNetService.Disconnect?.(g.NetError?.Quit ?? 0, true);
+    } catch {}
+  }
+  activeNetService = null;
+}
+
+export function getActiveNetService() {
+  return activeNetService;
+}
+
+let virtualPortSeq = 10000;
+
+export interface MpSessionHandle {
+  role: 'host' | 'client';
+  roomCode: string;
+  netService: any;
+  lobby: any;
+  localPeerId: number;
+}
+
+export async function createHostedLobby(lobbyListener: any, maxPlayers = 4, customRoomCode?: string): Promise<MpSessionHandle> {
+  installENetTransport();
+  stopActiveNetService(true);
+
+  const roomCode = (customRoomCode || generateRoomCode(6)).trim().toUpperCase();
+  const urls = resolveRelayEndpoints(roomCode, 'host', maxPlayers);
+  const pre = await connectRelaySocket(urls, 'host');
+  const port = ++virtualPortSeq;
+  pendingSockets.set(`host:${port}`, pre);
+
+  const netService = new g.NetHostGameService().$ctor_NetHostGameService();
+  const err = netService.StartENetHost(port, maxPlayers);
+  if (err != null && err.errorReason) {
+    try { pre.ws.close(); } catch {}
+    throw new Error('START_HOST_FAILED');
+  }
+
+  bindActiveNetService(netService, pre.ws);
+
+  const lobby = new g.StartRunLobby().$ctor_StartRunLobby$4(
+    g.GameMode.Standard,
+    netService,
+    lobbyListener,
+    maxPlayers
+  );
+  const unlockState = g.SaveManager.Instance.GenerateUnlockStateFromProgress();
+  const maxMpAsc = g.SaveManager.Instance.Progress?.MaxMultiplayerAscension ?? 0;
+  lobby.AddLocalHostPlayer(unlockState, maxMpAsc);
+
+  return { role: 'host', roomCode, netService, lobby, localPeerId: 1 };
+}
+
+export async function joinHostedLobby(roomCodeRaw: string, lobbyListener: any): Promise<MpSessionHandle> {
+  installENetTransport();
+  stopActiveNetService(true);
+
+  const roomCode = roomCodeRaw.trim().toUpperCase();
+  if (!roomCode) throw new Error('EMPTY_ROOM_CODE');
+
+  const urls = resolveRelayEndpoints(roomCode, 'client', 4);
+  const pre = await connectRelaySocket(urls, 'client');
+  const port = ++virtualPortSeq;
+  const virtualIp = `relay-${roomCode}`;
+  pendingSockets.set(`client:${virtualIp}:${port}`, pre);
+
+  const initializer = new g.ENetClientConnectionInitializer().$ctor_ENetClientConnectionInitializer(
+    pre.assignedPeerId,
+    virtualIp,
+    port
+  );
+  const joinFlow = new g.JoinFlow().$ctor_JoinFlow();
+  const sceneTree = (ext('Godot.Engine') as any).GetMainLoop();
+
+  let joinResult: any;
+  try {
+    joinResult = await joinFlow.Begin(initializer, sceneTree);
+  } catch (e) {
+    try { pre.ws.close(); } catch {}
+    throw e;
+  }
+
+  const netService = joinFlow.NetService;
+  // Take over per-frame Update() immediately after JoinFlow.Begin stops its temporary loop
+  bindActiveNetService(netService, pre.ws);
+
+  const lobby = new g.StartRunLobby().$ctor_StartRunLobby$4(
+    joinResult.gameMode ?? g.GameMode.Standard,
+    netService,
+    lobbyListener,
+    4
+  );
+  lobby.InitializeFromMessage(joinResult.joinResponse);
+
+  return { role: 'client', roomCode, netService, lobby, localPeerId: pre.assignedPeerId };
+}
+
+/** Launch a multiplayer run from StartRunLobby.BeginRun callback (both Host and Client execute this).
+ *  IMPORTANT: shouldSave is false so live multiplayer runs never overwrite or touch the player's local singleplayer save. */
+export async function launchMultiplayerRunFromLobby(opts: {
+  lobby: any;
+  seed: string;
+  acts: any[];
+  modifiers: any[];
+  attach?: (runState: any) => void;
+}) {
+  const { lobby, seed, acts, modifiers, attach } = opts;
+  const allChars = Array.from(g.ModelDb.AllCharacters) as any[];
+  const players = Array.from(lobby.Players as any[]).map((lp: any, idx: number) => {
+    let ch = lp.character;
+    if (g.RandomCharacter && ch instanceof g.RandomCharacter) {
+      // Deterministic resolution per seed + slot so all peers resolve identical character
+      const h = Math.abs(g.StringHelper.GetDeterministicHashCode(`${seed}:${lp.id}:${idx}`));
+      ch = allChars[h % allChars.length];
+    }
+    const unlock = g.UnlockState.FromSerializable(lp.unlockState);
+    return g.Player.CreateForNewRun$CharacterModel_UnlockState_UInt64(ch, unlock, lp.id);
+  });
+
+  // Unbind StartRunLobby handlers while keeping NetService alive for RunLobby
+  lobby.CleanUp(false);
+
+  const mutableActs = Array.from(acts).map((a: any) => a.ToMutable());
+  const runState = g.RunState.CreateForNewRun(players, mutableActs, modifiers ?? [], lobby.Ascension ?? 0, seed);
+  const rm = g.RunManager.Instance;
+  rm.SetUpNewMultiPlayer(runState, lobby, false, lobby.DailyTime ?? null);
+  await rm.FinalizeStartingRelics();
+  rm.Launch();
+  attach?.(runState);
+  await rm.EnterAct(0, false);
+  return runState;
+}

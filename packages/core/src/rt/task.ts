@@ -37,7 +37,10 @@ export class Task<T = any> {
     const cbs = this.cbs!;
     this.cbs = null;
     for (const cb of cbs) cb();
-    if (status === FAULT && !this.$observed) setTimeout(() => { if (!this.$observed) console.error('[rt] unobserved task exception:', this.error); }, 0);
+    if (status === FAULT && !this.$observed) {
+      const isCancel = v instanceof (ext('System.OperationCanceledException') as any);
+      if (!isCancel) setTimeout(() => { if (!this.$observed) console.error('[rt] unobserved task exception:', this.error); }, 0);
+    }
     return true;
   }
   $on(cb: () => void) {
@@ -228,6 +231,7 @@ export class CancellationTokenSource {
     this.IsCancellationRequested = true;
     for (const cb of this.$cbs.splice(0)) cb();
   }
+  CancelAsync() { this.Cancel(); return Task.CompletedTask; }
   CancelAfter(ms: number) { setTimeout(() => this.Cancel(), ms); }
   Dispose() {}
 }

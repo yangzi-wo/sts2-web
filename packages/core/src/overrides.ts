@@ -88,3 +88,37 @@ g.AchievementsHelper.CheckForDefeatedAllEnemiesAchievement = (act: any, player: 
   const beaten = new Set(Array.from(g.SaveManager.Instance.Progress.EnemyStats.Values).filter((e: any) => e.TotalWins > 0).map((e: any) => e.Id.Entry));
   if (Array.from(act.AllMonsters).every((m: any) => beaten.has(m.Id.Entry))) g.AchievementsUtil.Unlock(achievement, player);
 };
+
+/** ENetPacket handshake helpers: MemoryExtensions.AsSpan(array).Slice(...) returns a shallow copy on JS arrays,
+ *  so WriteUInt64BigEndian in generated code would write into the discarded slice instead of the packet buffer. */
+const writeU64Be = (arr: number[], off: number, v: number) => {
+  for (let i = 0; i < 8; i++) arr[off + (7 - i)] = Math.floor(v / 2 ** (8 * i)) & 255;
+};
+const readU64Be = (arr: number[], off: number): number => {
+  let v = 0;
+  for (let i = 0; i < 8; i++) v = v * 256 + ((arr[off + i] ?? 0) & 255);
+  return v;
+};
+if (g.ENetPacket) {
+  g.ENetPacket.FromHandshakeRequest = (request: any) => {
+    const array = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    writeU64Be(array, 1, Number(request.netId));
+    return new g.ENetPacket().$ctor_ENetPacket(array);
+  };
+  g.ENetPacket.prototype.AsHandshakeRequest = function () {
+    const req = new g.ENetHandshakeRequest().$zero_ENetHandshakeRequest();
+    req.netId = readU64Be(this._packetBytes, 1);
+    return req;
+  };
+  g.ENetPacket.FromHandshakeResponse = (response: any) => {
+    const array = [1, response.status & 255, 0, 0, 0, 0, 0, 0, 0, 0];
+    writeU64Be(array, 2, Number(response.netId));
+    return new g.ENetPacket().$ctor_ENetPacket(array);
+  };
+  g.ENetPacket.prototype.AsHandshakeResponse = function () {
+    const resp = new g.ENetHandshakeResponse().$zero_ENetHandshakeResponse();
+    resp.status = this._packetBytes[1];
+    resp.netId = readU64Be(this._packetBytes, 2);
+    return resp;
+  };
+}

@@ -519,7 +519,7 @@ provide('System.Array', {
   FindAll: (a: any[], p: any) => a.filter((x) => p(x)),
   LastIndexOf: (a: any[], x: any) => a.lastIndexOf(x),
   Clear: (a: any[], i = 0, n = a.length - i) => { for (let k = i; k < i + n; k++) a[k] = null; },
-  Copy: (src: any[], a: any, b?: any, c?: any, d?: any) => { if (c === undefined) { for (let i = 0; i < b; i++) a[i] = src[i]; } else { for (let i = 0; i < d; i++) c[b + i] = src[a + i]; } },
+  Copy: (src: any[], a: any, b?: any, c?: any, d?: any) => { if (c === undefined) { for (let i = 0; i < b; i++) a[i] = src[i]; } else { for (let i = 0; i < d; i++) b[c + i] = src[a + i]; } },
   Resize: (r: any, n: number) => { r.v = (r.v ?? []).slice(0, n); while (r.v.length < n) r.v.push(null); },
   Sort: (a: any[], c?: any) => (a as any).Sort(c),
   Reverse: (a: any[]) => a.reverse(),
@@ -910,6 +910,7 @@ const utf8 = new TextEncoder();
 provide('System.Text.Encoding', {
   UTF8: {
     GetBytes: (s: any, a?: any, b?: any, arr?: any, off?: any) => {
+      if (typeof s === 'string' && Array.isArray(a) && b === undefined) { const bytes = utf8.encode(s); for (let i = 0; i < bytes.length; i++) a[i] = bytes[i]; return bytes.length; }
       if (typeof s === 'string' && arr !== undefined) { const bytes = utf8.encode(s.substr(a, b)); for (let i = 0; i < bytes.length; i++) arr[off + i] = bytes[i]; return bytes.length; }
       return Array.from(utf8.encode(typeof s === 'string' ? s : charsToStr(s)));
     },
@@ -921,15 +922,21 @@ provide('System.Text.Encoding', {
 });
 const le = (arr: number[], v: number, n: number, off = 0) => { for (let i = 0; i < n; i++) arr[off + i] = Math.floor(v / 2 ** (8 * i)) & 255; };
 const rle = (arr: number[], n: number, signed: boolean) => { let v = 0; for (let i = n - 1; i >= 0; i--) v = v * 256 + (arr[i] & 255); if (signed && v >= 2 ** (8 * n - 1)) v -= 2 ** (8 * n); return v; };
+const be = (arr: number[], v: number, n: number, off = 0) => { for (let i = 0; i < n; i++) arr[off + (n - 1 - i)] = Math.floor(v / 2 ** (8 * i)) & 255; };
+const rbe = (arr: number[], n: number, off = 0) => { let v = 0; for (let i = 0; i < n; i++) v = v * 256 + ((arr[off + i] ?? 0) & 255); return v; };
 provide('System.Buffers.Binary.BinaryPrimitives', {
   WriteInt32LittleEndian: (a: number[], v: number) => le(a, v >>> 0, 4), WriteUInt32LittleEndian: (a: number[], v: number) => le(a, v >>> 0, 4),
   WriteInt16LittleEndian: (a: number[], v: number) => le(a, v & 0xffff, 2), WriteUInt16LittleEndian: (a: number[], v: number) => le(a, v & 0xffff, 2),
   WriteInt64LittleEndian: (a: number[], v: number) => le(a, v, 8), WriteUInt64LittleEndian: (a: number[], v: number) => le(a, v, 8),
+  WriteUInt64BigEndian: (a: number[], v: number) => be(a, v, 8),
   ReadInt32LittleEndian: (a: number[]) => rle(a, 4, true), ReadUInt32LittleEndian: (a: number[]) => rle(a, 4, false),
   ReadInt16LittleEndian: (a: number[]) => rle(a, 2, true), ReadUInt16LittleEndian: (a: number[]) => rle(a, 2, false),
   ReadInt64LittleEndian: (a: number[]) => rle(a, 8, true), ReadUInt64LittleEndian: (a: number[]) => rle(a, 8, false),
+  ReadUInt64BigEndian: (a: number[]) => rbe(a, 8),
   WriteSingleLittleEndian: (a: number[], v: number) => { const b = new Uint8Array(new Float32Array([v]).buffer); b.forEach((x, i) => (a[i] = x)); },
   ReadSingleLittleEndian: (a: number[]) => new Float32Array(new Uint8Array(a.slice(0, 4)).buffer)[0],
+  WriteDoubleLittleEndian: (a: number[], v: number) => { const b = new Uint8Array(new Float64Array([v]).buffer); b.forEach((x, i) => (a[i] = x)); },
+  ReadDoubleLittleEndian: (a: number[]) => new Float64Array(new Uint8Array(a.slice(0, 8)).buffer)[0],
 });
 Object.defineProperty(Array.prototype, 'AsSpan', { value(this: any[], a?: number, b?: number) { return a === undefined ? this : this.slice(a, b === undefined ? undefined : a + b); }, configurable: true, writable: true, enumerable: false });
 provide('System.Collections.Concurrent.ConcurrentStack`1', Stack);
