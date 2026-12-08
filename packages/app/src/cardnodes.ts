@@ -1225,7 +1225,7 @@ export class MouseCardPlay {
       if (line) NThoughtBubbleVfx.Create(safe(() => line.GetFormattedText(), ''), this.card.Owner.Creature, 1);
       return;
     }
-    this.cardNode.CardHighlight.AnimFlash();
+    this.cardNode?.CardHighlight.AnimFlash();
     const mode = this.skipDrag ? TM.ClickMouseToTarget : this.leftDown || this.touch ? TM.ReleaseMouseToTarget : TM.ClickMouseToTarget;
     this.tryShowEvokingOrbs();
     this.cardNode?.CardHighlight.AnimFlash();
@@ -1281,11 +1281,11 @@ export class MouseCardPlay {
     } else this.CancelPlayCard();
   }
   CancelPlayCard() {
-    if (this.trying) return;
+    if (this.trying || this.cancelled) return;
+    this.cancelled = true;
     this.cardNode?.SetPreviewTarget(null);
     this.cleanup();
-    this.finish(false);
-    this.cancelled = true;
+    if (!this.hand.$freed && !this.holder.$freed) this.finish(false);
   }
   private finish(success: boolean) {
     if (this.done) return;

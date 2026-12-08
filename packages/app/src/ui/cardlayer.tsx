@@ -165,11 +165,21 @@ export function usePointer(hand: () => HandView | null) {
       mouse.x = ((e.clientX - r.left) / r.width) * 1920;
       mouse.y = ((e.clientY - r.top) / r.height) * 1080;
     };
+    let suppressContextUntil = 0;
     const button = (down: boolean) => (e: PointerEvent) => {
       if (!e.isPrimary) return;
       move(e);
-      hand()?.currentPlay?.button(e.button, down);
+      const h = hand();
+      if (e.button === 2 && down && (h?.currentPlay || targetManager.IsInSelection)) {
+        suppressContextUntil = performance.now() + 600;
+      }
+      h?.currentPlay?.button(e.button, down);
       targetManager.button(e.button, down);
+    };
+    const contextMenu = (e: MouseEvent) => {
+      if (hand() || targetManager.IsInSelection || performance.now() < suppressContextUntil) {
+        e.preventDefault();
+      }
     };
     const cancel = () => {
       hand()?.currentPlay?.CancelPlayCard();
@@ -181,12 +191,14 @@ export function usePointer(hand: () => HandView | null) {
     window.addEventListener('pointerdown', bd, true);
     window.addEventListener('pointerup', bu, true);
     window.addEventListener('pointercancel', cancelled, true);
+    window.addEventListener('contextmenu', contextMenu, true);
     window.addEventListener('blur', cancel);
     return () => {
       window.removeEventListener('pointermove', move, true);
       window.removeEventListener('pointerdown', bd, true);
       window.removeEventListener('pointerup', bu, true);
       window.removeEventListener('pointercancel', cancelled, true);
+      window.removeEventListener('contextmenu', contextMenu, true);
       window.removeEventListener('blur', cancel);
     };
   }, []);

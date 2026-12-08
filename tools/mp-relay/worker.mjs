@@ -241,9 +241,40 @@ export class RoomRelay extends DurableObject {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    const activeSessions = this.ctx.storage.sql.exec("SELECT COUNT(*) AS cnt FROM sessions").toArray();
-    const sessionCount = activeSessions.length ? Number(activeSessions[0].cnt) : sockets.length;
+    // Reap expired client sessions first so stale grace-period entries never block new joins.
+    const now = Date.now();
+    const expiredClients = this.ctx.storage.sql
+      .exec("SELECT peer_id FROM sessions WHERE role = 'client' AND disconnected_at IS NOT NULL AND ? - disconnected_at >= ?", now, GRACE_MS)
+      .toArray();
+    for (const row of expiredClients) {
+      const pid = Number(row.peer_id);
+      this._deleteSession(pid);
+      if (hostWs) {
+        try { hostWs.send(JSON.stringify({ type: "peer_disconnect", peerId: pid })); } catch { /* ignore */ }
+      }
+    }
+
     const limit = Number(hostSess?.max_players || hostWs?.deserializeAttachment()?.maxPlayers || 4);
+    let activeSessions = this.ctx.storage.sql.exec("SELECT COUNT(*) AS cnt FROM sessions").toArray();
+    let sessionCount = activeSessions.length ? Number(activeSessions[0].cnt) : sockets.length;
+
+    // If the room appears full only because a crashed/disconnected client is still inside the 30s grace window,
+    // evict the oldest disconnected client slot so the player can rejoin immediately with the room code.
+    if (sessionCount >= limit) {
+      const disconnectedClient = this.ctx.storage.sql
+        .exec("SELECT peer_id FROM sessions WHERE role = 'client' AND disconnected_at IS NOT NULL ORDER BY disconnected_at ASC LIMIT 1")
+        .toArray();
+      if (disconnectedClient.length > 0) {
+        const evictedId = Number(disconnectedClient[0].peer_id);
+        this._deleteSession(evictedId);
+        if (hostWs) {
+          try { hostWs.send(JSON.stringify({ type: "peer_disconnect", peerId: evictedId })); } catch { /* ignore */ }
+        }
+        activeSessions = this.ctx.storage.sql.exec("SELECT COUNT(*) AS cnt FROM sessions").toArray();
+        sessionCount = activeSessions.length ? Number(activeSessions[0].cnt) : sockets.length;
+      }
+    }
+
     if (sessionCount >= limit) {
       this.ctx.acceptWebSocket(server);
       server.send(JSON.stringify({ type: "error", code: "ROOM_FULL", message: "Room is full" }));
