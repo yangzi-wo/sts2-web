@@ -271,7 +271,7 @@ export const isMapVisible = () => S.visible;
 /** A new run or the main menu: the run's NMapScreen goes away with it. */
 export function resetMap() {
   S.tween?.Kill(); S.actTween?.Kill();
-  S.actTween = null; S.isOpen = false; ui.mapOpen = false; S.banners = [];
+  S.actTween = null; S.isOpen = false; S.traveling = false; ui.mapOpen = false; S.banners = [];
   hide();
 }
 /** NTopBarMapButton.OnRelease (and the map hotkey). */
@@ -325,6 +325,7 @@ function tryCancelStartOfActAnim() {
 
 // ------------------------------------------------------------------ travel
 export function setTravelEnabled(b: boolean) {
+  if (b) S.traveling = false;
   S.travelEnabled = b && safe(() => G.Hook.ShouldProceedToNextMapPoint(rs()), true);
   refreshAllPointVisuals();
 }
@@ -591,6 +592,7 @@ function unfocus(n: MapNode) {
 }
 function press(n: MapNode, e: PointerEvent) {
   if (e.button !== 0) return;
+  n.focus = true;
   const [x, y] = toStage(e);
   S.press = { n, x, y, cancelled: false };
   if (!travelable(n)) return;

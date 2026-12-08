@@ -220,6 +220,44 @@ describe('Multiplayer ENet transport & StartRunLobby handshake', () => {
 
       await new Promise((r) => setTimeout(r, 40));
       expect(receivedEventChoice).toEqual({ optionIndex: 1, senderId: 2 });
+
+      // Now test Floor 1 -> Floor 2 MapSelectionSynchronizer transition across Host and Client
+      const floor1Coord = new G.MapCoord().$ctor_MapCoord$2(2, 0);
+      hostRs.AddVisitedMapCoord(floor1Coord);
+      clientRs.AddVisitedMapCoord(floor1Coord);
+      const loc1 = new G.RunLocation().$ctor_RunLocation$2(floor1Coord, 0);
+      hostBuf.OnRunLocationChanged(loc1);
+      clientBuf.OnRunLocationChanged(loc1);
+      hostMapSync.OnRunLocationChanged(loc1);
+      clientMapSync.OnRunLocationChanged(loc1);
+
+      const floor2Coord = new G.MapCoord().$ctor_MapCoord$2(2, 1);
+      const vote2 = new G.MapVote().$zero_MapVote();
+      vote2.coord = floor2Coord;
+      vote2.mapGenerationCount = hostMapSync.MapGenerationCount;
+
+      hostQSync.RequestEnqueue(
+        new G.VoteForMapCoordAction().$ctor_VoteForMapCoordAction(hostRs.GetPlayer(1), loc1, vote2),
+      );
+      clientQSync.RequestEnqueue(
+        new G.VoteForMapCoordAction().$ctor_VoteForMapCoordAction(clientRs.GetPlayer(2), loc1, vote2),
+      );
+
+      await new Promise((r) => setTimeout(r, 60));
+      const h2 = hostQSet.GetReadyAction();
+      const c2 = clientQSet.GetReadyAction();
+      expect(h2).toBeInstanceOf(G.VoteForMapCoordAction);
+      expect(c2).toBeInstanceOf(G.VoteForMapCoordAction);
+
+      // Test PickRelicAction over RunLocationTargetedMessageBuffer & ActionQueueSynchronizer
+      const hostPick = new G.PickRelicAction().$ctor_PickRelicAction(hostRs.GetPlayer(1), 0);
+      const clientPick = new G.PickRelicAction().$ctor_PickRelicAction(clientRs.GetPlayer(2), 1);
+      hostQSync.RequestEnqueue(hostPick);
+      clientQSync.RequestEnqueue(clientPick);
+      await new Promise((r) => setTimeout(r, 60));
+
+      const allQueued = Array.from((hostQSet as any)._actionQueues ?? []).flatMap((q: any) => Array.from(q.actions ?? []));
+      expect(allQueued.some((a: any) => a instanceof G.PickRelicAction)).toBe(true);
     } finally {
       clearInterval(pump);
       try { hostNet.Disconnect(0, true); } catch {}
