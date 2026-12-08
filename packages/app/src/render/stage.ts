@@ -142,9 +142,9 @@ function computeLayout(cs: any): Map<any, Slot> {
   let x0 = Math.max((half - span) * 0.5, 150);
   if (x0 + span > half && cols > 1) { gap = (half - 150 - width) / (cols - 1); span = width + (cols - 1) * gap; x0 = (half - span) * 0.5; }
   if (players.length && safeBool(() => enc.FullyCenterPlayers)) x0 = -bw(players[0]) * 0.5;
-  let tx = x0;
+  let tx = x0, col = 0, row = 0;
   for (const p of players) {
-    const py = 200;
+    const py = 200 - row * 125;
     local.set(p, [-tx - bw(p) * 0.5, py]);
     let pets = allies.filter((c: any) => !c.IsPlayer && c.PetOwner === p.Player);
     if (p.Player?.Character?.Id?.Entry === 'NECROBINDER') {
@@ -161,6 +161,8 @@ function computeLayout(cs: any): Map<any, Slot> {
     const step = pets.length > 1 ? bw(p) / (pets.length - 1) : 0;
     pets.forEach((pet: any, i: number) => local.set(pet, [-tx + 20 - i * step - bw(pet) * 0.5, py + 10]));
     tx += bw(p) + gap;
+    col++;
+    if (col >= cols) { col = 0; row++; tx = x0; }
   }
 
   // enemies: encounter slots when the encounter has a scene, otherwise a centred row

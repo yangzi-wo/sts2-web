@@ -4,7 +4,8 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { Container } from 'pixi.js';
-import { G, $, N } from '../game';
+import { G, $, N, list, getLocalPlayer } from '../game';
+import { invalidate } from '../store';
 import { overlayApp } from '../render/cardfx';
 import { playSpriteVfx } from '../render/scene';
 import { imageUrl } from '../assets';
@@ -91,8 +92,25 @@ export function RestScreen({ view }: { view: any }) {
   };
   useLayoutEffect(() => { view.paint = paint; paint(); return () => { if (view.paint === paint) view.paint = undefined; }; });
   const n = view.options.length, total = n * W + Math.max(0, n - 1) * GAP;
+  const players = list(rs?.Players ?? []);
+  const me = rs ? getLocalPlayer(rs) : null;
+  useEffect(() => {
+    const offs: Array<() => void> = [];
+    for (const p of players) {
+      const c = p?.Creature;
+      if (!c) continue;
+      const h = () => invalidate();
+      c.CurrentHpChanged = $.dcombine(c.CurrentHpChanged, h);
+      c.MaxHpChanged = $.dcombine(c.MaxHpChanged, h);
+      offs.push(() => {
+        c.CurrentHpChanged = $.dremove(c.CurrentHpChanged, h);
+        c.MaxHpChanged = $.dremove(c.MaxHpChanged, h);
+      });
+    }
+    return () => offs.forEach((f) => f());
+  }, [rs]);
   return (
-    <div class="rest" data-shake>
+    <div class="rest" data-shake onContextMenu={(e) => { if (view.pickingAlly) { e.preventDefault(); view.pickAlly(null); } }}>
       <Backdrop id={`rest:${rs?.TotalFloor}`} build={() => restSiteBackdrop(rs, view.fireOut)} />
       <div class="rest-choices" ref={choices}>
         <div class="rest-intro" ref={intro} style={{ visibility: view.introHidden ? 'hidden' : undefined }}>
@@ -101,8 +119,109 @@ export function RestScreen({ view }: { view: any }) {
         </div>
         <div class="rest-desc" ref={desc}><RichText text={view.description} /></div>
       </div>
+      {players.length > 1 && <RestPartyStrip players={players} me={me} />}
+      {view.pickingAlly && <MendAllyPicker view={view} players={players} />}
       <ProceedButton enabled={view.proceedOn} onClick={() => view.proceed()} />
       <RestVfxLayer />
+    </div>
+  );
+}
+
+function RestPartyStrip({ players, me }: { players: any[]; me: any }) {
+  return (
+    <div style={{
+      position: 'absolute', left: '50%', bottom: '42px', transform: 'translateX(-50%)',
+      display: 'flex', gap: '16px', alignItems: 'center', zIndex: 5, pointerEvents: 'none',
+    }}>
+      {players.map((p: any, idx: number) => {
+        const cid = String(safe(() => p.Character.Id.Entry, 'ironclad')).toLowerCase();
+        const name = safe(() => p.Character.Title.GetFormattedText(), cid);
+        const c = p.Creature;
+        const hp = c?.CurrentHp ?? 0, max = Math.max(1, c?.MaxHp ?? 1);
+        const pct = Math.max(0, Math.min(100, (hp / max) * 100));
+        const isMe = p === me;
+        return (
+          <div key={p.NetId ?? idx} style={{
+            display: 'flex', alignItems: 'center', gap: '10px', padding: '8px 14px', borderRadius: '14px',
+            background: 'rgba(12, 15, 24, 0.84)',
+            border: isMe ? '1.5px solid rgba(239, 200, 81, 0.65)' : '1.5px solid rgba(160, 185, 220, 0.35)',
+            boxShadow: '0 6px 18px rgba(0, 0, 0, 0.45)', minWidth: '205px',
+          }}>
+            <img src={imageUrl(`images/ui/top_panel/character_icon_${cid}.png`) ?? ''} style={{ width: '38px', height: '38px' }} />
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: '15px', color: '#fff6e2', fontFamily: 'Kreon, serif', fontWeight: 700, marginBottom: '4px' }}>
+                {name}{isMe ? ' (你)' : ` · P${idx + 1}`}
+              </div>
+              <div style={{ position: 'relative', height: '14px', borderRadius: '999px', background: 'rgba(255,255,255,0.12)', overflow: 'hidden' }}>
+                <div style={{ width: `${pct}%`, height: '100%', background: 'linear-gradient(90deg, #c9343b, #ff6b72)', borderRadius: '999px' }} />
+                <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', fontSize: '11px', fontWeight: 700, color: '#fff6e2', textShadow: '0 1px 2px #000' }}>
+                  {hp}/{c?.MaxHp ?? 0}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+function MendAllyPicker({ view, players }: { view: any; players: any[] }) {
+  const candidates = players.filter((p: any) => view.canPickAlly(p));
+  return (
+    <div style={{
+      position: 'absolute', inset: 0, background: 'rgba(6, 8, 14, 0.62)', zIndex: 20,
+      display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '20px',
+    }}>
+      <div style={{ fontSize: '34px', fontFamily: 'Kreon, serif', fontWeight: 700, color: '#fff6e2', textShadow: '0 2px 10px rgba(0,0,0,0.8)' }}>
+        选择要愈合的队友
+      </div>
+      <div style={{ display: 'flex', gap: '20px', flexWrap: 'wrap', justifyContent: 'center', maxWidth: '960px' }}>
+        {candidates.map((p: any, idx: number) => {
+          const cid = String(safe(() => p.Character.Id.Entry, 'ironclad')).toLowerCase();
+          const name = safe(() => p.Character.Title.GetFormattedText(), cid);
+          const c = p.Creature;
+          const hp = c?.CurrentHp ?? 0, max = Math.max(1, c?.MaxHp ?? 1);
+          const heal = safe(() => G.MendRestSiteOption.GetHealAmount(p), 0);
+          const pct = Math.max(0, Math.min(100, (hp / max) * 100));
+          return (
+            <button
+              key={p.NetId ?? idx}
+              type="button"
+              onPointerEnter={() => { playOneShot('event:/sfx/ui/clicks/ui_hover'); view.hoverAlly(p); }}
+              onPointerLeave={() => view.unhoverAlly()}
+              onClick={() => { playOneShot('event:/sfx/ui/clicks/ui_click'); view.pickAlly(p); }}
+              style={{
+                display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '10px',
+                padding: '18px 24px', minWidth: '220px', borderRadius: '18px', cursor: 'pointer',
+                background: 'rgba(20, 24, 36, 0.94)', border: '2px solid rgba(239, 200, 81, 0.65)',
+                color: '#fff6e2', boxShadow: '0 10px 28px rgba(0,0,0,0.55)',
+              }}
+            >
+              <img src={imageUrl(`images/ui/top_panel/character_icon_${cid}.png`) ?? ''} style={{ width: '56px', height: '56px' }} />
+              <div style={{ fontSize: '20px', fontFamily: 'Kreon, serif', fontWeight: 700 }}>{name}</div>
+              <div style={{ width: '100%', position: 'relative', height: '16px', borderRadius: '999px', background: 'rgba(255,255,255,0.12)', overflow: 'hidden' }}>
+                <div style={{ width: `${pct}%`, height: '100%', background: 'linear-gradient(90deg, #c9343b, #ff6b72)' }} />
+                <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', fontSize: '12px', fontWeight: 700, color: '#fff6e2' }}>
+                  {hp}/{c?.MaxHp ?? 0} HP
+                </div>
+              </div>
+              <div style={{ fontSize: '16px', color: '#7ee787', fontWeight: 700 }}>愈合 +{heal} HP</div>
+            </button>
+          );
+        })}
+      </div>
+      <button
+        type="button"
+        onClick={() => { playOneShot('event:/sfx/ui/clicks/ui_click'); view.pickAlly(null); }}
+        style={{
+          padding: '10px 28px', borderRadius: '999px', cursor: 'pointer',
+          background: 'rgba(30, 35, 50, 0.92)', border: '1.5px solid rgba(255,255,255,0.28)',
+          color: '#fff6e2', fontSize: '18px', fontFamily: 'Kreon, serif',
+        }}
+      >
+        取消
+      </button>
     </div>
   );
 }

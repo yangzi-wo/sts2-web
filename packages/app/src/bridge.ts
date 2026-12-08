@@ -36,6 +36,7 @@ const NMerchantRoom = N('Rooms.NMerchantRoom');
 const NTreasureRoom = N('Rooms.NTreasureRoom');
 const NMapRoom = N('Rooms.NMapRoom');
 const NOverlayStack = N('Screens.Overlays.NOverlayStack');
+const NTargetManager = N('Combat.NTargetManager');
 const NCardHolder = N('Cards.Holders.NCardHolder');
 const NCard = N('Cards.NCard');
 
@@ -666,8 +667,66 @@ export class RestSiteView extends NRestSiteRoom {
   AnimateDescriptionUp() { this.descPosTween?.Kill(); this.descPosTween = play(this, new $.WebTween()); this.descPosTween.TweenProperty(this.fx, 'desc_y', 513, 0.8).SetTrans(TR.Expo).SetEase(EZ.Out); }
   SetText(text: string) { this.descTween?.Kill(); this.fx.DescA = 1; this.description = text; this.paint?.(); invalidate(); }
   FadeOutOptionDescription() { this.descTween?.Kill(); this.descTween = play(this, new $.WebTween()); this.descTween.TweenProperty(this.fx, 'desc_a', 0, 1).SetEase(EZ.Out).SetTrans(TR.Expo).From(1); }
-  GetButtonForOption() { return null; }
+  GetButtonForOption(opt?: any) {
+    const i = opt ? this.options.indexOf(opt) : -1;
+    const n = this.options.length, total = n * 246.786 + Math.max(0, n - 1) * 100;
+    const x = i >= 0 ? 960.5 - total / 2 + i * (246.786 + 100) : 960.5 - 123;
+    return {
+      GlobalPosition: new $.Vector2(x, 340),
+      Size: new $.Vector2(246.786, 246),
+      RefreshTextState: () => {
+        if (this.pickingAlly && opt) this.SetText(safeGet(() => opt.Description?.GetFormattedText?.() ?? '', ''));
+        invalidate();
+      },
+    };
+  }
   GetCharacterForPlayer(p: any) { return this.characterAnims.find((c) => c.Player === p) ?? null; }
+  pickingAlly = false;
+  private allyPickTcs: any = null;
+  private allyHoveredCbs = new Set<any>();
+  private allyUnhoveredCbs = new Set<any>();
+  beginAllyPick(allowFn?: any) {
+    this.pickingAlly = true;
+    this.allyPickTcs = tcs();
+    this.allyAllowFn = allowFn ?? null;
+    invalidate();
+    return this.allyPickTcs.Task;
+  }
+  private allyAllowFn: any = null;
+  canPickAlly(p: any) {
+    const ch = this.GetCharacterForPlayer(p);
+    if (!ch) return false;
+    return this.allyAllowFn ? safeGet(() => !!this.allyAllowFn(ch), true) : p !== getLocalPlayer(this.runState);
+  }
+  connectTargetSignal(sig: any, cb: any) {
+    const name = String(sig ?? '');
+    if (name.includes('Unhovered')) this.allyUnhoveredCbs.add(cb);
+    else if (name.includes('Hovered')) this.allyHoveredCbs.add(cb);
+  }
+  disconnectTargetSignal(sig: any, cb: any) {
+    const name = String(sig ?? '');
+    if (name.includes('Unhovered')) this.allyUnhoveredCbs.delete(cb);
+    else if (name.includes('Hovered')) this.allyHoveredCbs.delete(cb);
+  }
+  hoverAlly(p: any) {
+    const ch = this.GetCharacterForPlayer(p);
+    if (!ch) return;
+    for (const cb of this.allyHoveredCbs) safeGet(() => (cb?.Call ? cb.Call(ch) : cb?.(ch)), null);
+  }
+  unhoverAlly() {
+    for (const cb of this.allyUnhoveredCbs) safeGet(() => (cb?.Call ? cb.Call(null) : cb?.(null)), null);
+  }
+  pickAlly(p: any | null) {
+    const t = this.allyPickTcs;
+    this.allyPickTcs = null;
+    this.pickingAlly = false;
+    this.allyAllowFn = null;
+    this.allyHoveredCbs.clear();
+    this.allyUnhoveredCbs.clear();
+    invalidate();
+    const ch = p ? this.GetCharacterForPlayer(p) : null;
+    t?.TrySetResult(ch);
+  }
   /** NRestSiteButton.SelectOption. */
   async select(option: any) {
     const i = this.options.indexOf(option);
@@ -678,6 +737,7 @@ export class RestSiteView extends NRestSiteRoom {
       ok = await G.RunManager.Instance.RestSiteSynchronizer.ChooseLocalOption(i);
       if (ok) void this.AfterSelectingOption(option);
     } finally {
+      if (this.pickingAlly) this.pickAlly(null);
       if (!ok) { await new Promise((r) => requestAnimationFrame(r)); this.EnableOptions(); }
     }
   }
@@ -708,6 +768,32 @@ NRestSiteRoom.Create = (room: any, rs: any) => {
   if (!v.options.length) v.showProceed();
   return v;
 };
+
+if (NTargetManager) {
+  let activeTask: any = null;
+  NTargetManager.Instance = {
+    StartTargeting(_type: number, _startPos: any, _mode: number, _cancelFn: any, allowFn: any) {
+      const rest = NRestSiteRoom.Instance;
+      if (rest && ui.room === rest) {
+        activeTask = rest.beginAllyPick(allowFn);
+        return;
+      }
+      activeTask = null;
+    },
+    Connect(sig: any, cb: any) {
+      NRestSiteRoom.Instance?.connectTargetSignal?.(sig, cb);
+    },
+    Disconnect(sig: any, cb: any) {
+      NRestSiteRoom.Instance?.disconnectTargetSignal?.(sig, cb);
+    },
+    SelectionFinished() {
+      if (activeTask) return activeTask;
+      const t = tcs();
+      t.TrySetResult(null);
+      return t.Task;
+    },
+  };
+}
 
 /** NMerchantSlot purchase: card removal has its own (cancelable) overload, which C# picks for that entry type. */
 export async function purchase(entry: any, inventory: any) {
@@ -1054,6 +1140,7 @@ export class TreasureView extends NTreasureRoom {
   private openedAt = 0;
   private done: any = null;
   private awarded: any = null;
+  private votesChanged: any = null;
   constructor(public room: any, public runState: any) { super(); }
   get proceedOn() { return this.claimed && !ui.overlays.length; }
   /** OpenChest. */
@@ -1070,7 +1157,14 @@ export class TreasureView extends NTreasureRoom {
     await this.room.DoExtraRewardsIfNeeded();
     const sync = G.RunManager.Instance.TreasureRoomRelicSynchronizer;
     this.awarded = (results: any) => this.onAwarded(results);
+    this.votesChanged = () => {
+      const me = safeGet(() => G.LocalContext.GetMe$IPlayerCollection(this.runState), null);
+      const myVote = me ? safeGet(() => sync.GetPlayerVote(me), null) : null;
+      if (myVote != null) this.pickedIdx = myVote;
+      invalidate();
+    };
     sync.RelicsAwarded = $.dcombine(sync.RelicsAwarded, this.awarded);
+    sync.VotesChanged = $.dcombine(sync.VotesChanged, this.votesChanged);
     this.done = tcs();
     this.animIn(list(sync.CurrentRelics));
     void this.relicFtue();
@@ -1133,7 +1227,8 @@ export class TreasureView extends NTreasureRoom {
   /** AnimateRelicAwards (single & multiplayer): obtain, the top-bar relic flies from the holder, the holder hides. */
   private onAwarded(results: any) {
     const sync = G.RunManager.Instance.TreasureRoomRelicSynchronizer;
-    sync.RelicsAwarded = $.dremove(sync.RelicsAwarded, this.awarded);
+    if (this.awarded) sync.RelicsAwarded = $.dremove(sync.RelicsAwarded, this.awarded);
+    if (this.votesChanged) sync.VotesChanged = $.dremove(sync.VotesChanged, this.votesChanged);
     this.clickable = false;
     for (const r of list(results)) {
       const relic = r.relic.ToMutable();

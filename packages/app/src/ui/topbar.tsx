@@ -417,6 +417,26 @@ function usePotionBelt(me: any) {
 export function TopBar({ rs }: { rs: any }) {
   useEffect(() => { const h = setInterval(() => { if (timerShown()) invalidate(); }, 1000); return () => clearInterval(h); }, []);
   const me = getLocalPlayer(rs);
+  const players = list(rs.Players ?? []);
+  useEffect(() => {
+    const offs: Array<() => void> = [];
+    for (const p of players) {
+      if (!p || p === me) continue;
+      const c = p.Creature;
+      const onChange = () => invalidate();
+      if (c) {
+        c.CurrentHpChanged = $.dcombine(c.CurrentHpChanged, onChange);
+        c.MaxHpChanged = $.dcombine(c.MaxHpChanged, onChange);
+        offs.push(() => {
+          c.CurrentHpChanged = $.dremove(c.CurrentHpChanged, onChange);
+          c.MaxHpChanged = $.dremove(c.MaxHpChanged, onChange);
+        });
+      }
+      p.GoldChanged = $.dcombine(p.GoldChanged, onChange);
+      offs.push(() => { p.GoldChanged = $.dremove(p.GoldChanged, onChange); });
+    }
+    return () => offs.forEach((f) => f());
+  }, [rs, me]);
   const buttons = N('NRun').Instance?.GlobalUi.TopBar;
   const c = me.Creature;
   const gold = useGoldLabel(me);
@@ -521,23 +541,38 @@ export function TopBar({ rs }: { rs: any }) {
         </div>
       </div>
       <RelicBar me={me} />
-      {list(rs.Players).length > 1 && (
+      {players.length > 1 && !ui.pauseOpen && (
         <div style={{ position: 'absolute', right: '24px', top: '92px', display: 'flex', flexDirection: 'column', gap: '8px', pointerEvents: 'none', zIndex: 12 }}>
-          {list(rs.Players).filter((p: any) => p !== me).map((ally: any) => {
+          {players.filter((p: any) => p !== me).map((ally: any) => {
             const allyId = String(safe(() => ally.Character.Id.Entry, 'ironclad')).toLowerCase();
+            const allyIdx = players.indexOf(ally) + 1;
+            const allyName = safe(() => ally.Character.Title.GetFormattedText(), allyId);
             const ac = ally.Creature;
+            const hp = ac?.CurrentHp ?? 0;
+            const max = Math.max(1, ac?.MaxHp ?? 1);
+            const pct = Math.max(0, Math.min(100, (hp / max) * 100));
             return (
               <div
                 key={ally.NetId}
                 style={{
-                  display: 'flex', alignItems: 'center', gap: '10px', padding: '6px 14px', borderRadius: '999px',
-                  background: 'rgba(12, 15, 24, 0.78)', border: '1px solid rgba(239, 200, 81, 0.35)', color: '#fff6e2',
-                  fontFamily: 'Kreon, serif', fontSize: '20px', fontWeight: 700, boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
+                  display: 'flex', alignItems: 'center', gap: '10px', padding: '7px 14px', borderRadius: '14px',
+                  background: 'rgba(12, 15, 24, 0.84)', border: '1px solid rgba(239, 200, 81, 0.42)', color: '#fff6e2',
+                  fontFamily: 'Kreon, serif', boxShadow: '0 4px 12px rgba(0,0,0,0.45)', minWidth: '218px',
                 }}
               >
-                <img src={imageUrl(`images/ui/top_panel/character_icon_${allyId}.png`) ?? ''} style={{ width: '28px', height: '28px' }} />
-                <span style={{ color: '#ff7b86' }}>{ac?.CurrentHp ?? 0}/{ac?.MaxHp ?? 0} HP</span>
-                <span style={{ color: '#efc851' }}>· {ally.Gold ?? 0}G</span>
+                <img src={imageUrl(`images/ui/top_panel/character_icon_${allyId}.png`) ?? ''} style={{ width: '32px', height: '32px', flexShrink: 0 }} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', fontSize: '14px', marginBottom: '3px' }}>
+                    <span style={{ fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>P{allyIdx} · {allyName}</span>
+                    <span style={{ color: '#efc851', fontWeight: 700, flexShrink: 0 }}>{ally.Gold ?? 0}G</span>
+                  </div>
+                  <div style={{ position: 'relative', height: '14px', borderRadius: '999px', background: 'rgba(255,255,255,0.14)', overflow: 'hidden' }}>
+                    <div style={{ width: `${pct}%`, height: '100%', background: hp > 0 ? 'linear-gradient(90deg, #c9343b, #ff6b72)' : '#555', borderRadius: '999px' }} />
+                    <div style={{ position: 'absolute', inset: 0, display: 'grid', placeItems: 'center', fontSize: '11px', fontWeight: 700, color: '#fff6e2', textShadow: '0 1px 2px #000' }}>
+                      {ac?.IsDead ? '已阵亡' : `${hp}/${ac?.MaxHp ?? 0}`}
+                    </div>
+                  </div>
+                </div>
               </div>
             );
           })}

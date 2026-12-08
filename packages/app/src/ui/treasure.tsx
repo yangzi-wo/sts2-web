@@ -2,8 +2,8 @@
 // treasureBackdrop), the common banner, the relic collection's single-player holder and the proceed button.
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
-import { G } from '../game';
-import { frameByName, frameStyle, atlasFrame } from '../assets';
+import { G, list } from '../game';
+import { frameByName, frameStyle, atlasFrame, imageUrl } from '../assets';
 import { playOneShot } from '../audio';
 import { loc } from '../i18n';
 import { Backdrop } from './backdrop';
@@ -40,10 +40,13 @@ export function TreasureScreen({ view }: { view: TreasureView }) {
             : view.holderShown && (
                 view.relics.length > 1
                   ? (
-                      <div style={{ position: 'absolute', left: '50%', top: '357px', transform: 'translateX(-50%)', display: 'flex', gap: '48px', alignItems: 'center' }} ref={holder}>
-                        {view.relics.map((rel, idx) => (
-                          <MultiRelicHolder key={idx} view={view} relic={rel} index={idx} />
-                        ))}
+                      <div style={{ position: 'absolute', left: '50%', top: '107px', transform: 'translateX(-50%)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '20px', pointerEvents: 'auto' }} ref={holder}>
+                        <div style={{ display: 'flex', gap: '48px', alignItems: 'center' }}>
+                          {view.relics.map((rel, idx) => (
+                            <MultiRelicHolder key={idx} view={view} relic={rel} index={idx} />
+                          ))}
+                        </div>
+                        <TreasureVoteHint view={view} />
                       </div>
                     )
                   : <RelicHolder view={view} el={holder} />
@@ -104,7 +107,11 @@ function RelicHolder({ view, el }: { view: TreasureView; el: { current: HTMLDivE
 
 function MultiRelicHolder({ view, relic, index }: { view: TreasureView; relic: any; index: number }) {
   const [st, setSt] = useState<'' | 'hover' | 'press'>('');
+  const pressedRef = useRef(false);
   const id = String(safe(() => relic.Id.Entry, '')).toLowerCase();
+  const players = list(view.runState?.Players ?? []);
+  const sync = safe(() => G.RunManager.Instance.TreasureRoomRelicSynchronizer, null as any);
+  const voters = players.filter((p: any) => safe(() => sync?.GetPlayerVote(p), null) === index);
   const selected = view.pickedIdx === index;
   const scale = st === 'hover' ? 2.1 : st === 'press' ? 1.9 : selected ? 2.08 : 2;
   const t = st === 'hover' ? 'scale .05s linear' : `scale .4s ${EXPO_OUT}`;
@@ -114,7 +121,7 @@ function MultiRelicHolder({ view, relic, index }: { view: TreasureView; relic: a
       style={{
         width: '204px', height: '204px', display: 'flex', alignItems: 'center', justifyContent: 'center', cursor: enabled ? 'pointer' : 'default',
         borderRadius: '24px', border: selected ? '2px solid rgba(239,200,81,0.9)' : '2px solid transparent',
-        boxShadow: selected ? '0 0 24px rgba(239,200,81,0.45)' : 'none', position: 'relative',
+        boxShadow: selected ? '0 0 24px rgba(239,200,81,0.45)' : 'none', position: 'relative', pointerEvents: 'auto',
       }}
       onPointerEnter={(e) => {
         if (!view.clickable) return;
@@ -123,13 +130,51 @@ function MultiRelicHolder({ view, relic, index }: { view: TreasureView; relic: a
         const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
         setTips(hoverTipsOf(relic), { kind: 'relic', rect: [r.left, r.top, 120, 120] });
       }}
-      onPointerLeave={() => { setSt(''); setTip(null); }}
-      onPointerDown={(e) => { if (e.button === 0 && enabled) { setSt('press'); playOneShot('event:/sfx/ui/clicks/ui_click'); } }}
-      onPointerUp={(e) => { if (e.button === 0 && st === 'press') { setSt('hover'); setTip(null); view.pick(index); } }}>
+      onPointerLeave={() => { pressedRef.current = false; setSt(''); setTip(null); }}
+      onPointerDown={(e) => { if (e.button === 0 && enabled) { pressedRef.current = true; setSt('press'); playOneShot('event:/sfx/ui/clicks/ui_click'); } }}
+      onPointerUp={(e) => {
+        if (e.button === 0 && pressedRef.current && enabled) {
+          pressedRef.current = false;
+          setSt('hover');
+          setTip(null);
+          view.pick(index);
+        }
+      }}>
       <div class="rh-relic" style={{ scale: String(scale / 2), transition: t }}>
         <div class="relic-outline" style={frameStyle(frameByName('relic_outline_atlas', id), 120, 120)} />
         <div style={frameStyle(atlasFrame(safe(() => relic.IconPath, '')) ?? frameByName('relic_atlas', id), 120, 120)} />
       </div>
+      {voters.length > 0 && (
+        <div style={{ position: 'absolute', bottom: '-14px', left: '50%', transform: 'translateX(-50%)', display: 'flex', gap: '4px', pointerEvents: 'none' }}>
+          {voters.map((p: any) => {
+            const cid = String(safe(() => p.Character.Id.Entry, 'ironclad')).toLowerCase();
+            return (
+              <img
+                key={p.NetId}
+                src={imageUrl(`images/ui/top_panel/character_icon_${cid}.png`) ?? ''}
+                style={{ width: '28px', height: '28px', borderRadius: '999px', border: '2px solid #efc851', background: 'rgba(12,15,24,0.9)' }}
+              />
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function TreasureVoteHint({ view }: { view: TreasureView }) {
+  const players = list(view.runState?.Players ?? []);
+  const sync = safe(() => G.RunManager.Instance.TreasureRoomRelicSynchronizer, null as any);
+  if (players.length <= 1 || !sync) return null;
+  const voted = players.filter((p: any) => safe(() => sync.GetPlayerVote(p), null) != null).length;
+  return (
+    <div style={{
+      padding: '6px 16px', borderRadius: '999px', background: 'rgba(12,15,24,0.78)', border: '1px solid rgba(239,200,81,0.35)',
+      color: '#fff6e2', fontSize: '18px', fontFamily: 'Kreon, serif', textAlign: 'center', pointerEvents: 'none',
+    }}>
+      {view.pickedIdx != null
+        ? `已选择遗物，等待队友投票 (${voted}/${players.length})`
+        : `点击选择你想获得的遗物 (${voted}/${players.length})`}
     </div>
   );
 }
