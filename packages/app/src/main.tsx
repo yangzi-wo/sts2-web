@@ -1,4 +1,5 @@
 import { Component, render, type ComponentChildren } from 'preact';
+import { useEffect, useState } from 'preact/hooks';
 import './style.css';
 import { G, $ } from './game';
 import { ui, setRenderer, startLoop, invalidate, type Screen } from './store';
@@ -140,6 +141,31 @@ class AppErrorBoundary extends Component<{ children: ComponentChildren }, { erro
   }
 }
 
+function MpStatusBanner() {
+  const [st, setSt] = useState<any>({ state: 'idle' });
+  useEffect(() => G.onMpStatusChange?.(setSt), []);
+  if (!st || st.state === 'idle' || st.state === 'connected') return null;
+  const text =
+    st.state === 'reconnecting'
+      ? `网络波动，正在自动重连（第 ${st.attempt ?? 1} 次）…`
+      : st.state === 'peer_reconnecting'
+        ? `队友网络波动，正在等待重连…`
+        : `联机已重新连接`;
+  const border =
+    st.state === 'reconnected' ? '1.5px solid rgba(110, 231, 183, 0.7)' : '1.5px solid rgba(239, 200, 81, 0.75)';
+  const color = st.state === 'reconnected' ? '#a7f3d0' : '#fef08a';
+  return (
+    <div style={{
+      position: 'fixed', top: '14px', left: '50%', transform: 'translateX(-50%)', zIndex: 9998,
+      padding: '8px 20px', borderRadius: '999px', background: 'rgba(12, 15, 24, 0.9)', border, color,
+      fontSize: '15px', fontWeight: 700, fontFamily: 'Kreon, serif', boxShadow: '0 8px 24px rgba(0,0,0,0.5)',
+      pointerEvents: 'none', whiteSpace: 'nowrap',
+    }}>
+      {text}
+    </div>
+  );
+}
+
 function App() {
   // AbstractMegaRichTextEffect: PrefsSave.TextEffectsEnabled turns wavy / shaky text off
   document.body.classList.toggle('no-text-fx', !tryOr(() => G.SaveManager.Instance.PrefsSave.TextEffectsEnabled, true));
@@ -161,6 +187,7 @@ function App() {
       {feedbackOpen() && <div class="viewport"><div class="stage-root settings-root"><FeedbackScreen /></div></div>}
       <ModalLayer />
       <Tip />
+      <MpStatusBanner />
       {ui.toast && <div class="toast" onClick={() => { ui.toast = ''; invalidate(); }}>{ui.toast}</div>}
       <DevConsole />
     </AppErrorBoundary>

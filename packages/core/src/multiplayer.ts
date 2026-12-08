@@ -33,11 +33,41 @@ interface LoopbackRoom {
 }
 const loopbackRooms = new Map<number, LoopbackRoom>();
 
+// ------------------------------------------------------------------ Reconnect & network status notifications
+export interface MpReconnectStatus {
+  state: 'idle' | 'connected' | 'reconnecting' | 'peer_reconnecting' | 'reconnected';
+  attempt?: number;
+  peerId?: number;
+}
+let mpStatus: MpReconnectStatus = { state: 'idle' };
+const mpStatusListeners = new Set<(s: MpReconnectStatus) => void>();
+let statusClearTimer: any = null;
+function emitMpStatus(next: MpReconnectStatus) {
+  mpStatus = next;
+  if (statusClearTimer) { clearTimeout(statusClearTimer); statusClearTimer = null; }
+  if (next.state === 'reconnected') {
+    statusClearTimer = setTimeout(() => {
+      if (mpStatus.state === 'reconnected') emitMpStatus({ state: 'connected' });
+    }, 2500);
+  }
+  for (const fn of mpStatusListeners) {
+    try { fn(mpStatus); } catch {}
+  }
+}
+export function onMpStatusChange(cb: (s: MpReconnectStatus) => void): () => void {
+  mpStatusListeners.add(cb);
+  cb(mpStatus);
+  return () => { mpStatusListeners.delete(cb); };
+}
+export function getMpStatus(): MpReconnectStatus { return mpStatus; }
+
 // ------------------------------------------------------------------ Pre-opened WebSocket handoff
 interface PreOpenedSocket {
   ws: WebSocket;
   role: 'host' | 'client';
   assignedPeerId: number;
+  sessionToken?: string;
+  urls: string[];
   bufferedMessages: (string | ArrayBuffer)[];
 }
 const pendingSockets = new Map<string, PreOpenedSocket>();
@@ -78,14 +108,109 @@ function installENetTransport() {
   ENetPeer.prototype.PeerDisconnectNow = disconnectPeer;
   ENetPeer.prototype.Reset = disconnectPeer;
 
+  // Shared transparent WebSocket reconnect helper for both Host and Client
+  const setupReconnectLoop = (
+    conn: any,
+    pre: PreOpenedSocket,
+    onMessage: (data: string | ArrayBuffer) => void,
+    onFinalDisconnect: () => void,
+    outQueue: Uint8Array[],
+  ) => {
+    let currentWs = pre.ws;
+    let reconnecting = false;
+    let reconnectTimer: any = null;
+    conn._intentionalClose = false;
+    conn._ws = currentWs;
+    emitMpStatus({ state: 'connected' });
+
+    const flushOut = (ws: WebSocket) => {
+      while (outQueue.length > 0 && ws.readyState === WebSocket.OPEN) {
+        const pkt = outQueue.shift()!;
+        try { ws.send(pkt); } catch { outQueue.unshift(pkt); break; }
+      }
+    };
+
+    const bindWs = (ws: WebSocket) => {
+      currentWs = ws;
+      conn._ws = ws;
+      activeKeepaliveWs = ws;
+      ws.binaryType = 'arraybuffer';
+      ws.onmessage = (ev) => {
+        onMessage(ev.data);
+        // Immediately pump activeNetService in a microtask so background/minimized host tabs respond in <1ms without waiting for rAF
+        queueMicrotask(() => { try { activeNetService?.Update?.(); } catch {} });
+      };
+      ws.onclose = (ev) => {
+        if (ws !== currentWs) return;
+        const fatalCode = ev.code === 1000 || ev.code === 4000 || ev.code === 4002 || ev.code === 4005;
+        if (conn._intentionalClose || fatalCode || !pre.sessionToken || !pre.urls.length) {
+          emitMpStatus({ state: 'idle' });
+          onFinalDisconnect();
+          return;
+        }
+        if (reconnecting) return;
+        reconnecting = true;
+        const startedAt = Date.now();
+        let attempt = 0;
+
+        const tryReconnect = async () => {
+          if (conn._intentionalClose) return;
+          if (Date.now() - startedAt > 28000) {
+            reconnecting = false;
+            emitMpStatus({ state: 'idle' });
+            onFinalDisconnect();
+            return;
+          }
+          attempt++;
+          emitMpStatus({ state: 'reconnecting', attempt });
+          const reconnectUrls = pre.urls.map((u) => {
+            const sep = u.includes('?') ? '&' : '?';
+            return `${u}${sep}reconnect=1&peerId=${pre.assignedPeerId}&token=${encodeURIComponent(pre.sessionToken!)}`;
+          });
+          try {
+            const nextPre = await connectRelaySocket(reconnectUrls, pre.role);
+            if (conn._intentionalClose) {
+              try { nextPre.ws.close(1000, 'Connection destroyed'); } catch {}
+              return;
+            }
+            reconnecting = false;
+            bindWs(nextPre.ws);
+            for (const m of nextPre.bufferedMessages.splice(0)) onMessage(m);
+            flushOut(nextPre.ws);
+            emitMpStatus({ state: 'reconnected' });
+          } catch (err: any) {
+            if (conn._intentionalClose) return;
+            if (err?.message === 'RECONNECT_EXPIRED' || err?.message === 'ROOM_NOT_FOUND') {
+              reconnecting = false;
+              emitMpStatus({ state: 'idle' });
+              onFinalDisconnect();
+              return;
+            }
+            const delay = Math.min(4000, 500 * Math.pow(1.5, attempt - 1));
+            reconnectTimer = setTimeout(tryReconnect, delay);
+          }
+        };
+
+        reconnectTimer = setTimeout(tryReconnect, 500);
+      };
+    };
+
+    conn._cancelReconnect = () => {
+      conn._intentionalClose = true;
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    };
+
+    bindWs(pre.ws);
+    for (const m of pre.bufferedMessages.splice(0)) onMessage(m);
+  };
+
   // Bind a pre-opened WebSocket to an ENetConnection instance
   const attachWebSocketHost = (conn: any, pre: PreOpenedSocket) => {
-    const ws = pre.ws;
-    conn._ws = ws;
     conn._peers = new Map<number, any>();
+    const outQueue: Uint8Array[] = [];
 
     const sendFrame = (targetPeerId: number, channel: number, bytes: number[]) => {
-      if (ws.readyState !== WebSocket.OPEN) return 1;
+      if (conn._intentionalClose) return 1;
       const frame = new Uint8Array(5 + bytes.length);
       frame[0] = (targetPeerId >> 8) & 0xff;
       frame[1] = targetPeerId & 0xff;
@@ -93,15 +218,27 @@ function installENetTransport() {
       frame[3] = 1; // host peerId = 1
       frame[4] = channel & 0xff;
       for (let i = 0; i < bytes.length; i++) frame[5 + i] = bytes[i] & 0xff;
-      ws.send(frame);
-      return 0;
+      const ws: WebSocket | null = conn._ws;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(frame);
+        return 0;
+      }
+      if (outQueue.length < 200) {
+        outQueue.push(frame);
+        return 0;
+      }
+      return 1;
     };
 
     const handleRawMessage = (data: string | ArrayBuffer) => {
       if (typeof data === 'string') {
         try {
           const msg = JSON.parse(data);
-          if (msg.type === 'peer_connect' && msg.peerId) {
+          if (msg.type === 'peer_reconnecting' && msg.peerId) {
+            emitMpStatus({ state: 'peer_reconnecting', peerId: Number(msg.peerId) });
+          } else if (msg.type === 'peer_reconnected' && msg.peerId) {
+            emitMpStatus({ state: 'reconnected', peerId: Number(msg.peerId) });
+          } else if (msg.type === 'peer_connect' && msg.peerId) {
             const pid = Number(msg.peerId);
             if (conn._peers.has(pid)) return;
             const peer = createPeerInstance(
@@ -109,7 +246,7 @@ function installENetTransport() {
               PEER_CONNECTED,
               (ch, b) => sendFrame(pid, ch, b),
               () => {
-                try { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'kick', peerId: pid })); } catch {}
+                try { if (conn._ws?.readyState === WebSocket.OPEN) conn._ws.send(JSON.stringify({ type: 'kick', peerId: pid })); } catch {}
               }
             );
             conn._peers.set(pid, peer);
@@ -136,7 +273,7 @@ function installENetTransport() {
           senderId,
           PEER_CONNECTED,
           (ch, b) => sendFrame(senderId, ch, b),
-          () => { try { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'kick', peerId: senderId })); } catch {} }
+          () => { try { if (conn._ws?.readyState === WebSocket.OPEN) conn._ws.send(JSON.stringify({ type: 'kick', peerId: senderId })); } catch {} }
         );
         conn._peers.set(senderId, peer);
         conn._queue.push({ type: EVENT_CONNECT, peer, channel: 0 });
@@ -144,33 +281,31 @@ function installENetTransport() {
       conn._queue.push({ type: EVENT_RECEIVE, peer, channel, packet: Array.from(buf.subarray(5)) });
     };
 
-    ws.binaryType = 'arraybuffer';
-    ws.onmessage = (ev) => {
-      handleRawMessage(ev.data);
-      // Immediately pump activeNetService in a microtask so background/minimized host tabs respond in <1ms without waiting for rAF
-      queueMicrotask(() => { try { activeNetService?.Update?.(); } catch {} });
-    };
-    ws.onclose = () => {
-      for (const [, peer] of conn._peers) {
-        if (peer._state !== PEER_DISCONNECTED) {
-          peer._state = PEER_DISCONNECTED;
-          conn._queue.push({ type: EVENT_DISCONNECT, peer, channel: 0 });
+    setupReconnectLoop(
+      conn,
+      pre,
+      handleRawMessage,
+      () => {
+        for (const [, peer] of conn._peers) {
+          if (peer._state !== PEER_DISCONNECTED) {
+            peer._state = PEER_DISCONNECTED;
+            conn._queue.push({ type: EVENT_DISCONNECT, peer, channel: 0 });
+          }
         }
-      }
-      conn._peers.clear();
-    };
-    for (const m of pre.bufferedMessages.splice(0)) handleRawMessage(m);
+        conn._peers.clear();
+      },
+      outQueue,
+    );
   };
 
   const attachWebSocketClient = (conn: any, pre: PreOpenedSocket) => {
-    const ws = pre.ws;
-    conn._ws = ws;
     const myPeerId = pre.assignedPeerId;
+    const outQueue: Uint8Array[] = [];
     const hostPeer = createPeerInstance(
       1,
       PEER_CONNECTED,
       (channel, bytes) => {
-        if (ws.readyState !== WebSocket.OPEN) return 1;
+        if (conn._intentionalClose) return 1;
         const frame = new Uint8Array(5 + bytes.length);
         frame[0] = 0;
         frame[1] = 1; // target = host (1)
@@ -178,10 +313,21 @@ function installENetTransport() {
         frame[3] = myPeerId & 0xff;
         frame[4] = channel & 0xff;
         for (let i = 0; i < bytes.length; i++) frame[5 + i] = bytes[i] & 0xff;
-        ws.send(frame);
-        return 0;
+        const ws: WebSocket | null = conn._ws;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(frame);
+          return 0;
+        }
+        if (outQueue.length < 200) {
+          outQueue.push(frame);
+          return 0;
+        }
+        return 1;
       },
-      () => { try { ws.close(1000, 'Client left'); } catch {} }
+      () => {
+        conn._cancelReconnect?.();
+        try { conn._ws?.close(1000, 'Client left'); } catch {}
+      }
     );
     conn._hostPeer = hostPeer;
     conn._queue.push({ type: EVENT_CONNECT, peer: hostPeer, channel: 0 });
@@ -190,7 +336,12 @@ function installENetTransport() {
       if (typeof data === 'string') {
         try {
           const msg = JSON.parse(data);
-          if (msg.type === 'host_disconnect') {
+          if (msg.type === 'peer_reconnecting') {
+            emitMpStatus({ state: 'peer_reconnecting', peerId: Number(msg.peerId || 1) });
+          } else if (msg.type === 'peer_reconnected') {
+            emitMpStatus({ state: 'reconnected', peerId: Number(msg.peerId || 1) });
+          } else if (msg.type === 'host_disconnect') {
+            conn._cancelReconnect?.();
             if (hostPeer._state !== PEER_DISCONNECTED) {
               hostPeer._state = PEER_DISCONNECTED;
               conn._queue.push({ type: EVENT_DISCONNECT, peer: hostPeer, channel: 0 });
@@ -205,19 +356,18 @@ function installENetTransport() {
       conn._queue.push({ type: EVENT_RECEIVE, peer: hostPeer, channel, packet: Array.from(buf.subarray(5)) });
     };
 
-    ws.binaryType = 'arraybuffer';
-    ws.onmessage = (ev) => {
-      handleRawMessage(ev.data);
-      // Immediately pump activeNetService in a microtask so background/minimized host tabs respond in <1ms without waiting for rAF
-      queueMicrotask(() => { try { activeNetService?.Update?.(); } catch {} });
-    };
-    ws.onclose = () => {
-      if (hostPeer._state !== PEER_DISCONNECTED) {
-        hostPeer._state = PEER_DISCONNECTED;
-        conn._queue.push({ type: EVENT_DISCONNECT, peer: hostPeer, channel: 0 });
-      }
-    };
-    for (const m of pre.bufferedMessages.splice(0)) handleRawMessage(m);
+    setupReconnectLoop(
+      conn,
+      pre,
+      handleRawMessage,
+      () => {
+        if (hostPeer._state !== PEER_DISCONNECTED) {
+          hostPeer._state = PEER_DISCONNECTED;
+          conn._queue.push({ type: EVENT_DISCONNECT, peer: hostPeer, channel: 0 });
+        }
+      },
+      outQueue,
+    );
     return hostPeer;
   };
 
@@ -323,10 +473,12 @@ function installENetTransport() {
   ENetConn.prototype.Flush = function () {};
 
   ENetConn.prototype.Destroy = function () {
+    this._cancelReconnect?.();
     if (this._ws) {
       try { this._ws.close(1000, 'Connection destroyed'); } catch {}
       this._ws = null;
     }
+    emitMpStatus({ state: 'idle' });
     if (this._loopbackPort != null) {
       const room = loopbackRooms.get(this._loopbackPort);
       if (room && room.hostConn === this) {
@@ -410,13 +562,27 @@ function connectRelaySocket(urls: string[], expectedRole: 'host' | 'client'): Pr
             if (expectedRole === 'host' && msg.type === 'host_ready') {
               settled = true;
               clearTimeout(timer);
-              resolve({ ws, role: 'host', assignedPeerId: 1, bufferedMessages: buffered });
+              resolve({
+                ws,
+                role: 'host',
+                assignedPeerId: 1,
+                sessionToken: msg.sessionToken,
+                urls,
+                bufferedMessages: buffered,
+              });
               return;
             }
             if (expectedRole === 'client' && msg.type === 'welcome' && msg.peerId) {
               settled = true;
               clearTimeout(timer);
-              resolve({ ws, role: 'client', assignedPeerId: Number(msg.peerId), bufferedMessages: buffered });
+              resolve({
+                ws,
+                role: 'client',
+                assignedPeerId: Number(msg.peerId),
+                sessionToken: msg.sessionToken,
+                urls,
+                bufferedMessages: buffered,
+              });
               return;
             }
           } catch {}
@@ -456,6 +622,7 @@ function connectRelaySocket(urls: string[], expectedRole: 'host' | 'client'): Pr
 
 // Active session ticker: drives NetHostGameService.Update() / NetClientGameService.Update() every frame + background timer
 let activeNetService: any = null;
+let activeKeepaliveWs: WebSocket | null = null;
 let stopFrameTicker: (() => void) | null = null;
 let bgPumpTimer: any = null;
 let keepaliveTimer: any = null;
@@ -463,6 +630,7 @@ let keepaliveTimer: any = null;
 export function bindActiveNetService(netService: any, ws?: WebSocket | null) {
   stopActiveNetService(false);
   activeNetService = netService;
+  activeKeepaliveWs = ws ?? null;
   const pumpOnce = () => {
     if (!activeNetService) return false;
     try {
@@ -477,8 +645,9 @@ export function bindActiveNetService(netService: any, ws?: WebSocket | null) {
   bgPumpTimer = setInterval(pumpOnce, 50);
   if (ws) {
     keepaliveTimer = setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) {
-        try { ws.send(JSON.stringify({ type: 'ping', t: Date.now() })); } catch {}
+      const cur = activeKeepaliveWs;
+      if (cur && cur.readyState === WebSocket.OPEN) {
+        try { cur.send(JSON.stringify({ type: 'ping', t: Date.now() })); } catch {}
       }
     }, 10000);
   }
@@ -489,6 +658,7 @@ export function stopActiveNetService(disconnect = true) {
     clearInterval(keepaliveTimer);
     keepaliveTimer = null;
   }
+  activeKeepaliveWs = null;
   if (bgPumpTimer) {
     clearInterval(bgPumpTimer);
     bgPumpTimer = null;

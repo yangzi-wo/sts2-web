@@ -1,5 +1,8 @@
 import { DurableObject } from "cloudflare:workers";
 
+const GRACE_MS = 30_000;
+const MAX_PENDING_PER_PEER = 200;
+
 function isAllowedOrigin(origin) {
   if (!origin) return true;
   try {
@@ -32,7 +35,19 @@ export class RoomRelay extends DurableObject {
         CREATE TABLE IF NOT EXISTS meta (
           k TEXT PRIMARY KEY,
           v INTEGER NOT NULL
-        )
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+          peer_id INTEGER PRIMARY KEY,
+          role TEXT NOT NULL,
+          token TEXT NOT NULL,
+          max_players INTEGER NOT NULL,
+          disconnected_at INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS pending_frames (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          target_peer_id INTEGER NOT NULL,
+          payload BLOB NOT NULL
+        );
       `);
     });
   }
@@ -56,11 +71,86 @@ export class RoomRelay extends DurableObject {
     return null;
   }
 
+  _getSession(peerId) {
+    const rows = this.ctx.storage.sql
+      .exec("SELECT peer_id, role, token, max_players, disconnected_at FROM sessions WHERE peer_id = ?", peerId)
+      .toArray();
+    return rows.length ? rows[0] : null;
+  }
+
+  _deleteSession(peerId) {
+    this.ctx.storage.sql.exec("DELETE FROM sessions WHERE peer_id = ?", peerId);
+    this.ctx.storage.sql.exec("DELETE FROM pending_frames WHERE target_peer_id = ?", peerId);
+  }
+
+  _enqueuePendingFrame(targetPeerId, bytes) {
+    const cntRows = this.ctx.storage.sql
+      .exec("SELECT COUNT(*) AS cnt FROM pending_frames WHERE target_peer_id = ?", targetPeerId)
+      .toArray();
+    const cnt = cntRows.length ? Number(cntRows[0].cnt) : 0;
+    if (cnt >= MAX_PENDING_PER_PEER) {
+      this.ctx.storage.sql.exec(
+        "DELETE FROM pending_frames WHERE id IN (SELECT id FROM pending_frames WHERE target_peer_id = ? ORDER BY id ASC LIMIT ?)",
+        targetPeerId,
+        cnt - MAX_PENDING_PER_PEER + 1
+      );
+    }
+    this.ctx.storage.sql.exec(
+      "INSERT INTO pending_frames (target_peer_id, payload) VALUES (?, ?)",
+      targetPeerId,
+      bytes
+    );
+  }
+
+  _flushPendingFrames(ws, peerId) {
+    const rows = this.ctx.storage.sql
+      .exec("SELECT id, payload FROM pending_frames WHERE target_peer_id = ? ORDER BY id ASC", peerId)
+      .toArray();
+    if (!rows.length) return;
+    this.ctx.storage.sql.exec("DELETE FROM pending_frames WHERE target_peer_id = ?", peerId);
+    for (const row of rows) {
+      try {
+        ws.send(new Uint8Array(row.payload));
+      } catch {
+        break;
+      }
+    }
+  }
+
+  _broadcastControl(payload, excludePeerId = null) {
+    const text = JSON.stringify(payload);
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment();
+      if (!att || att.peerId === excludePeerId) continue;
+      try {
+        ws.send(text);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  async _scheduleNextAlarm() {
+    const graceRows = this.ctx.storage.sql
+      .exec("SELECT MIN(disconnected_at) AS min_dc FROM sessions WHERE disconnected_at IS NOT NULL")
+      .toArray();
+    const minDc = graceRows.length && graceRows[0].min_dc != null ? Number(graceRows[0].min_dc) : null;
+    if (minDc != null) {
+      const due = Math.max(Date.now() + 1000, minDc + GRACE_MS);
+      await this.ctx.storage.setAlarm(due);
+    } else if (this.ctx.getWebSockets().length > 0) {
+      await this.ctx.storage.setAlarm(Date.now() + 2 * 3600_000);
+    } else {
+      await this.ctx.storage.setAlarm(Date.now() + 60_000);
+    }
+  }
+
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname.endsWith("/status")) {
       const sockets = this.ctx.getWebSockets();
-      const hasHost = sockets.some((w) => w.deserializeAttachment()?.role === "host");
+      const hasHost =
+        sockets.some((w) => w.deserializeAttachment()?.role === "host") || Boolean(this._getSession(1));
       return Response.json({ ok: true, hasHost, players: sockets.length }, { headers: CORS_HEADERS });
     }
 
@@ -70,37 +160,91 @@ export class RoomRelay extends DurableObject {
 
     const role = url.searchParams.get("role") === "host" ? "host" : "client";
     const maxPlayers = Math.min(8, Math.max(2, Number(url.searchParams.get("max") || 4)));
+    const isReconnect = url.searchParams.get("reconnect") === "1";
+    const reqPeerId = Number(url.searchParams.get("peerId") || 0);
+    const reqToken = url.searchParams.get("token") || "";
+
     const sockets = this.ctx.getWebSockets();
     const hostWs = sockets.find((w) => w.deserializeAttachment()?.role === "host") || null;
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
 
+    // Handle session-token reconnect for either Host or Client
+    if (isReconnect) {
+      const sess = reqPeerId > 0 ? this._getSession(reqPeerId) : null;
+      if (!sess || sess.token !== reqToken || sess.role !== role) {
+        this.ctx.acceptWebSocket(server);
+        server.send(JSON.stringify({ type: "error", code: "RECONNECT_EXPIRED", message: "Session expired" }));
+        server.close(4005, "Reconnect expired");
+        return new Response(null, { status: 101, webSocket: client });
+      }
+
+      // Close any stale half-open socket without triggering disconnect
+      const oldWs = this._getSocketByPeerId(reqPeerId);
+      if (oldWs) {
+        oldWs.serializeAttachment(null);
+        try {
+          oldWs.close(4009, "Replaced by reconnect");
+        } catch {
+          // ignore
+        }
+      }
+
+      this.ctx.storage.sql.exec("UPDATE sessions SET disconnected_at = NULL WHERE peer_id = ?", reqPeerId);
+      server.serializeAttachment({
+        role: sess.role,
+        peerId: reqPeerId,
+        token: sess.token,
+        maxPlayers: Number(sess.max_players),
+      });
+      this.ctx.acceptWebSocket(server, [sess.role === "host" ? "host" : `peer:${reqPeerId}`]);
+      await this._scheduleNextAlarm();
+
+      if (sess.role === "host") {
+        server.send(JSON.stringify({ type: "host_ready", peerId: 1, sessionToken: sess.token, reconnected: true }));
+      } else {
+        server.send(JSON.stringify({ type: "welcome", peerId: reqPeerId, sessionToken: sess.token, reconnected: true }));
+      }
+      this._flushPendingFrames(server, reqPeerId);
+      this._broadcastControl({ type: "peer_reconnected", peerId: reqPeerId }, reqPeerId);
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
     if (role === "host") {
-      if (hostWs) {
+      const existingHostSess = this._getSession(1);
+      if (hostWs || existingHostSess) {
         this.ctx.acceptWebSocket(server);
         server.send(JSON.stringify({ type: "error", code: "ROOM_TAKEN", message: "Room code already in use" }));
         server.close(4001, "Room already has a host");
         return new Response(null, { status: 101, webSocket: client });
       }
-      server.serializeAttachment({ role: "host", peerId: 1, maxPlayers });
+      const token = crypto.randomUUID();
+      this.ctx.storage.sql.exec(
+        "INSERT OR REPLACE INTO sessions (peer_id, role, token, max_players, disconnected_at) VALUES (1, 'host', ?, ?, NULL)",
+        token,
+        maxPlayers
+      );
+      server.serializeAttachment({ role: "host", peerId: 1, token, maxPlayers });
       this.ctx.acceptWebSocket(server, ["host"]);
-      await this.ctx.storage.setAlarm(Date.now() + 2 * 3600_000);
-      server.send(JSON.stringify({ type: "host_ready", peerId: 1 }));
+      await this._scheduleNextAlarm();
+      server.send(JSON.stringify({ type: "host_ready", peerId: 1, sessionToken: token }));
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    // Client role
-    if (!hostWs) {
+    // Client initial join
+    const hostSess = this._getSession(1);
+    if (!hostWs && !hostSess) {
       this.ctx.acceptWebSocket(server);
       server.send(JSON.stringify({ type: "error", code: "ROOM_NOT_FOUND", message: "Room not found or host offline" }));
       server.close(4004, "Room not found");
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    const hostAtt = hostWs.deserializeAttachment() || {};
-    const limit = hostAtt.maxPlayers || 4;
-    if (sockets.length >= limit) {
+    const activeSessions = this.ctx.storage.sql.exec("SELECT COUNT(*) AS cnt FROM sessions").toArray();
+    const sessionCount = activeSessions.length ? Number(activeSessions[0].cnt) : sockets.length;
+    const limit = Number(hostSess?.max_players || hostWs?.deserializeAttachment()?.maxPlayers || 4);
+    if (sessionCount >= limit) {
       this.ctx.acceptWebSocket(server);
       server.send(JSON.stringify({ type: "error", code: "ROOM_FULL", message: "Room is full" }));
       server.close(4003, "Room full");
@@ -108,15 +252,24 @@ export class RoomRelay extends DurableObject {
     }
 
     const peerId = this._nextPeerId();
-    server.serializeAttachment({ role: "client", peerId });
+    const token = crypto.randomUUID();
+    this.ctx.storage.sql.exec(
+      "INSERT OR REPLACE INTO sessions (peer_id, role, token, max_players, disconnected_at) VALUES (?, 'client', ?, ?, NULL)",
+      peerId,
+      token,
+      limit
+    );
+    server.serializeAttachment({ role: "client", peerId, token, maxPlayers: limit });
     this.ctx.acceptWebSocket(server, [`peer:${peerId}`]);
-    await this.ctx.storage.setAlarm(Date.now() + 2 * 3600_000);
+    await this._scheduleNextAlarm();
 
-    server.send(JSON.stringify({ type: "welcome", peerId }));
-    try {
-      hostWs.send(JSON.stringify({ type: "peer_connect", peerId }));
-    } catch {
-      // ignore
+    server.send(JSON.stringify({ type: "welcome", peerId, sessionToken: token }));
+    if (hostWs) {
+      try {
+        hostWs.send(JSON.stringify({ type: "peer_connect", peerId }));
+      } catch {
+        // ignore
+      }
     }
 
     return new Response(null, { status: 101, webSocket: client });
@@ -132,8 +285,11 @@ export class RoomRelay extends DurableObject {
         if (cmd.type === "ping") {
           ws.send(JSON.stringify({ type: "pong", t: cmd.t }));
         } else if (cmd.type === "kick" && att.role === "host" && cmd.peerId) {
-          const target = this._getSocketByPeerId(Number(cmd.peerId));
+          const targetId = Number(cmd.peerId);
+          this._deleteSession(targetId);
+          const target = this._getSocketByPeerId(targetId);
           if (target && target !== ws) {
+            target.serializeAttachment(null);
             target.close(4002, "Disconnected by host");
           }
         }
@@ -148,11 +304,9 @@ export class RoomRelay extends DurableObject {
     if (bytes.byteLength < 5) return;
 
     const targetPeerId = (bytes[0] << 8) | bytes[1];
-    // Stamp authenticated senderPeerId to prevent spoofing
     bytes[2] = (att.peerId >> 8) & 0xff;
     bytes[3] = att.peerId & 0xff;
 
-    // Clients may only send to Host (peerId = 1); Host may send to any connected Client
     if (att.role === "client" && targetPeerId !== 1) return;
 
     const targetWs = this._getSocketByPeerId(targetPeerId);
@@ -160,13 +314,18 @@ export class RoomRelay extends DurableObject {
       try {
         targetWs.send(bytes);
       } catch {
-        // target closed
+        const sess = this._getSession(targetPeerId);
+        if (sess) this._enqueuePendingFrame(targetPeerId, bytes);
       }
+    } else {
+      // Buffer frames while target is in disconnect grace period
+      const sess = this._getSession(targetPeerId);
+      if (sess) this._enqueuePendingFrame(targetPeerId, bytes);
     }
   }
 
   async webSocketClose(ws, code, reason) {
-    this._handleDisconnect(ws);
+    await this._handleDisconnect(ws, code, reason);
     try {
       ws.close(code, reason);
     } catch {
@@ -175,42 +334,94 @@ export class RoomRelay extends DurableObject {
   }
 
   async webSocketError(ws) {
-    this._handleDisconnect(ws);
+    await this._handleDisconnect(ws, 1006, "WebSocket error");
   }
 
-  _handleDisconnect(ws) {
+  async _handleDisconnect(ws, code = 1006, reason = "") {
     const att = ws.deserializeAttachment();
     if (!att) return;
     ws.serializeAttachment(null);
 
-    if (att.role === "host") {
-      for (const other of this.ctx.getWebSockets()) {
-        if (other === ws) continue;
-        try {
-          other.send(JSON.stringify({ type: "host_disconnect" }));
-          other.close(4000, "Host disconnected");
-        } catch {
-          // ignore
+    const intentional =
+      code === 1000 ||
+      code === 4002 ||
+      reason === "Client left" ||
+      reason === "Connection destroyed" ||
+      reason === "Disconnected by host";
+
+    if (intentional) {
+      this._deleteSession(att.peerId);
+      if (att.role === "host") {
+        this._teardownRoom();
+      } else {
+        const hostWs = this._getSocketByPeerId(1);
+        if (hostWs) {
+          try {
+            hostWs.send(JSON.stringify({ type: "peer_disconnect", peerId: att.peerId }));
+          } catch {
+            // ignore
+          }
         }
       }
-    } else {
-      const hostWs = this._getSocketByPeerId(1);
-      if (hostWs) {
-        try {
-          hostWs.send(JSON.stringify({ type: "peer_disconnect", peerId: att.peerId }));
-        } catch {
-          // ignore
-        }
+      await this._scheduleNextAlarm();
+      return;
+    }
+
+    // Unexpected drop: enter 30s grace period instead of immediately tearing down the game
+    this.ctx.storage.sql.exec(
+      "UPDATE sessions SET disconnected_at = ? WHERE peer_id = ?",
+      Date.now(),
+      att.peerId
+    );
+    this._broadcastControl({ type: "peer_reconnecting", peerId: att.peerId, graceMs: GRACE_MS }, att.peerId);
+    await this._scheduleNextAlarm();
+  }
+
+  _teardownRoom() {
+    for (const other of this.ctx.getWebSockets()) {
+      other.serializeAttachment(null);
+      try {
+        other.send(JSON.stringify({ type: "host_disconnect" }));
+        other.close(4000, "Host disconnected");
+      } catch {
+        // ignore
       }
     }
+    this.ctx.storage.sql.exec("DELETE FROM sessions");
+    this.ctx.storage.sql.exec("DELETE FROM pending_frames");
   }
 
   async alarm() {
-    const sockets = this.ctx.getWebSockets();
-    if (sockets.length === 0) {
+    const now = Date.now();
+    const expired = this.ctx.storage.sql
+      .exec("SELECT peer_id, role FROM sessions WHERE disconnected_at IS NOT NULL AND ? - disconnected_at >= ?", now, GRACE_MS)
+      .toArray();
+
+    for (const row of expired) {
+      const pid = Number(row.peer_id);
+      if (row.role === "host") {
+        this._teardownRoom();
+        await this.ctx.storage.deleteAll();
+        return;
+      } else {
+        this._deleteSession(pid);
+        const hostWs = this._getSocketByPeerId(1);
+        if (hostWs) {
+          try {
+            hostWs.send(JSON.stringify({ type: "peer_disconnect", peerId: pid }));
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    const remainingSessions = this.ctx.storage.sql.exec("SELECT COUNT(*) AS cnt FROM sessions").toArray();
+    const count = remainingSessions.length ? Number(remainingSessions[0].cnt) : 0;
+    if (count === 0 && this.ctx.getWebSockets().length === 0) {
       await this.ctx.storage.deleteAll();
     } else {
-      await this.ctx.storage.setAlarm(Date.now() + 2 * 3600_000);
+      await this._scheduleNextAlarm();
     }
   }
 }
@@ -221,18 +432,18 @@ export default {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
-    if (!isAllowedOrigin(request.headers.get("Origin"))) {
-      return new Response("Forbidden origin", { status: 403 });
+    const origin = request.headers.get("Origin");
+    if (!isAllowedOrigin(origin)) {
+      return new Response("Forbidden Origin", { status: 403, headers: CORS_HEADERS });
     }
 
     const url = new URL(request.url);
-    // Match both /mp/room/:code and /room/:code
-    const match = url.pathname.match(/^(?:\/mp)?\/room\/([A-Za-z0-9_-]{3,16})(\/status)?$/);
+    const match = url.pathname.match(/\/room\/([A-Za-z0-9_-]{3,16})(?:\/status)?$/);
     if (!match) {
-      if (url.pathname === "/mp/health" || url.pathname === "/health") {
-        return Response.json({ ok: true, service: "sts2-mp-relay" }, { headers: CORS_HEADERS });
-      }
-      return new Response("Not Found", { status: 404, headers: CORS_HEADERS });
+      return Response.json(
+        { ok: true, service: "sts2-mp-relay", usage: "/room/<CODE>" },
+        { headers: CORS_HEADERS }
+      );
     }
 
     const roomCode = match[1].toUpperCase();

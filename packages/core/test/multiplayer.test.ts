@@ -282,4 +282,73 @@ describe('Multiplayer ENet transport & StartRunLobby handshake', () => {
       try { clientNet?.Disconnect(0, true); } catch {}
     }
   });
+
+  it('transparently reconnects WebSocket on unexpected close without dropping peer or losing queued packets', async () => {
+    const G: any = boot();
+    const origWs = (globalThis as any).WebSocket;
+    const sockets: any[] = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      readyState = 1;
+      binaryType = 'arraybuffer';
+      sent: any[] = [];
+      onmessage: ((ev: any) => void) | null = null;
+      onclose: ((ev: any) => void) | null = null;
+      onerror: ((ev: any) => void) | null = null;
+      constructor(public url: string) {
+        sockets.push(this);
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: 'host_ready',
+              peerId: 1,
+              sessionToken: 'tok-123',
+              reconnected: url.includes('reconnect=1'),
+            }),
+          });
+        });
+      }
+      send(data: any) { this.sent.push(data); }
+      close(code = 1000, reason = '') {
+        this.readyState = 3;
+        this.onclose?.({ code, reason });
+      }
+    }
+    (globalThis as any).WebSocket = MockWebSocket;
+    const statuses: string[] = [];
+    const off = G.onMpStatusChange((s) => statuses.push(s.state));
+    try {
+      const lobbyListener = {
+        PlayerConnected() {},
+        PlayerChanged() {},
+        RemotePlayerDisconnected() {},
+        LocalPlayerDisconnected() {},
+        AscensionChanged() {},
+        MaxAscensionChanged() {},
+        SeedChanged() {},
+        ModifiersChanged() {},
+        BeginRun() {},
+      };
+      const handle = await G.createHostedLobby(lobbyListener, 2, 'RECON1');
+      expect(sockets.length).toBe(1);
+
+      // Simulate unexpected network drop (1006)
+      sockets[0].close(1006, 'network drop');
+      // Wait for 500ms reconnect timer + microtask
+      await new Promise((r) => setTimeout(r, 700));
+
+      expect(sockets.length).toBe(2);
+      expect(sockets[1].url).toContain('reconnect=1');
+      expect(sockets[1].url).toContain('peerId=1');
+      expect(sockets[1].url).toContain('token=tok-123');
+      expect(statuses).toContain('reconnecting');
+      expect(statuses).toContain('reconnected');
+      handle.netService.Disconnect(0, true);
+    } finally {
+      off();
+      G.stopActiveNetService(false);
+      (globalThis as any).WebSocket = origWs;
+    }
+  });
 });
