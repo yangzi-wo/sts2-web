@@ -5,7 +5,7 @@ import { G, list } from '../game';
 import { playOneShot, stopMusic } from '../audio';
 import { ui, invalidate } from '../store';
 import { imageUrl } from '../assets';
-import { startMultiplayerRun } from '../flow';
+import { startMultiplayerRun, startSavedMultiplayerRun, rejoinActiveMultiplayerRun } from '../flow';
 import { BackButton, NGoldArrowButton } from './buttons';
 import { charSelectBg } from '../render/scene';
 import { transitionView } from './transition';
@@ -26,6 +26,8 @@ function formatRelayError(err: any): string {
   if (msg.includes('ROOM_NOT_FOUND')) return t('未找到该房间，或房主已离开', 'Room not found or host offline');
   if (msg.includes('ROOM_FULL') || msg.includes('LobbyFull')) return t('该房间人数已满', 'Room is full');
   if (msg.includes('ROOM_TAKEN')) return t('房间号冲突，请重试创建', 'Room code already taken, please retry');
+  if (msg.includes('NotInSaveGame')) return t('你的账号不在该多人存档中', 'You are not in this saved multiplayer run');
+  if (msg.includes('INVALID_MULTIPLAYER_SAVE')) return t('本地多人存档无效或已损坏', 'Local multiplayer save is missing or invalid');
   if (msg.includes('Version mismatch') || msg.includes('hash mismatch')) return t('双方网页版本不一致，请房主和队员都按 Ctrl+F5 强制刷新网页后重试', 'Version mismatch: both players please hard-refresh (Ctrl+F5) and retry');
   if (msg.includes('RunInProgress')) return t('该房间已经出发开始游戏了', 'This room has already started the run');
   if (msg.includes('Could not connect') || msg.includes('CONNECT_TIMEOUT')) return t('连接房主超时，请确认房主页面未关闭（建议双方按 Ctrl+F5 刷新到最新版后重新建房）', 'Timed out waiting for host response (both players please refresh to latest build and recreate room)');
@@ -33,7 +35,7 @@ function formatRelayError(err: any): string {
 }
 
 export function MultiplayerScreen() {
-  const [phase, setPhase] = useState<'entry' | 'lobby'>('entry');
+  const [phase, setPhase] = useState<'entry' | 'lobby' | 'loaded_lobby'>('entry');
   const [joinCode, setJoinCode] = useState(() => pendingInviteRoomCode || '');
   const [maxPlayers, setMaxPlayers] = useState(4);
   const [busy, setBusy] = useState(false);
@@ -106,6 +108,39 @@ export function MultiplayerScreen() {
     },
   });
 
+  const buildLoadListener = () => ({
+    PlayerConnected: () => { playOneShot('event:/sfx/ui/clicks/ui_click'); bump(); },
+    PlayerReadyChanged: () => bump(),
+    RemotePlayerDisconnected: () => {
+      ui.toast = t('一名队友已离开读档房间', 'A player left the loaded lobby');
+      bump();
+    },
+    LocalPlayerDisconnected: () => {
+      if (launchingRef.current) return;
+      leaveLobby(true);
+      setPhase('entry');
+      setErrMsg(t('与房间的连接已断开', 'Disconnected from the room'));
+      bump();
+    },
+    ShouldAllowRunToBegin: async () => true,
+    BeginRun: async () => {
+      if (launchingRef.current) return;
+      launchingRef.current = true;
+      const sess = sessionRef.current;
+      if (!sess?.lobby) return;
+      const lobby = sess.lobby;
+      stopMusic();
+      const firstChar = safe(() => G.ModelDb.GetById(G.CharacterModel, lobby.Run.Players[0].CharacterId), null);
+      if (firstChar) {
+        safe(() => playOneShot(firstChar.CharacterTransitionSfx), undefined);
+        await transitionView.FadeOut(0.8, safe(() => firstChar.CharacterSelectTransitionPath, undefined));
+      } else {
+        await transitionView.FadeOut(0.5);
+      }
+      await startSavedMultiplayerRun({ lobby });
+    },
+  });
+
   const handleHost = async () => {
     if (busy) return;
     setBusy(true);
@@ -127,6 +162,29 @@ export function MultiplayerScreen() {
     }
   };
 
+  const handleHostSaved = async () => {
+    if (busy) return;
+    setBusy(true);
+    setErrMsg('');
+    try {
+      const listener = buildLoadListener();
+      const sess = await G.createLoadedHostedLobby(listener);
+      sessionRef.current = sess;
+      setPhase('loaded_lobby');
+      bump();
+    } catch (e) {
+      setErrMsg(formatRelayError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAbandonSavedMp = () => {
+    playOneShot('event:/sfx/ui/clicks/ui_click');
+    safe(() => G.SaveManager.Instance.DeleteCurrentMultiplayerRun(), undefined);
+    bump();
+  };
+
   const handleJoin = async () => {
     const code = joinCode.trim().toUpperCase();
     if (busy || !code) {
@@ -138,6 +196,26 @@ export function MultiplayerScreen() {
     try {
       const listener = buildListener();
       const sess = await G.joinHostedLobby(code, listener);
+      if (sess.kind === 'rejoin') {
+        launchingRef.current = true;
+        sessionRef.current = sess;
+        stopMusic();
+        await transitionView.FadeOut(0.5);
+        await rejoinActiveMultiplayerRun({
+          netService: sess.netService,
+          rejoinResponse: sess.rejoinResponse,
+        });
+        return;
+      }
+      if (sess.kind === 'loaded_lobby') {
+        // Rebind LoadRunLobby listener with load-lobby callbacks
+        const loadListener = buildLoadListener();
+        sess.lobby.LobbyListener = loadListener;
+        sessionRef.current = sess;
+        setPhase('loaded_lobby');
+        bump();
+        return;
+      }
       sessionRef.current = sess;
       const lp = sess.lobby.LocalPlayer;
       if (lp?.character) {
@@ -153,7 +231,7 @@ export function MultiplayerScreen() {
   };
 
   const handleBack = () => {
-    if (phase === 'lobby') {
+    if (phase === 'lobby' || phase === 'loaded_lobby') {
       leaveLobby(true);
       setPhase('entry');
       setErrMsg('');
@@ -164,6 +242,17 @@ export function MultiplayerScreen() {
   };
 
   if (phase === 'entry') {
+    const hasMpSave = safe(() => G.SaveManager.Instance.HasMultiplayerRunSave, false);
+    const mpSaveSummary = hasMpSave
+      ? safe(() => {
+          const r = G.SaveManager.Instance.LoadMultiplayerRunSave()?.SaveData;
+          if (!r) return null;
+          const cnt = list(r.Players ?? []).length;
+          const act = (r.CurrentActIndex ?? 0) + 1;
+          return { cnt, act, floor: r.ActFloor ?? 1 };
+        }, null)
+      : null;
+
     return (
       <div
         style={{
@@ -196,6 +285,52 @@ export function MultiplayerScreen() {
               }}
             >
               {errMsg}
+            </div>
+          )}
+
+          {hasMpSave && (
+            <div
+              style={{
+                marginBottom: '24px', padding: '18px 24px', borderRadius: '18px',
+                background: 'linear-gradient(90deg, rgba(66, 198, 128, 0.18) 0%, rgba(36, 124, 98, 0.14) 100%)',
+                border: '1px solid rgba(93, 224, 152, 0.45)',
+                display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '16px',
+              }}
+            >
+              <div>
+                <div style={{ fontSize: '22px', fontWeight: 700, color: '#6ff0a8' }}>
+                  {t('发现未完成的多人联机存档', 'Saved Multiplayer Run Found')}
+                </div>
+                <div style={{ fontSize: '16px', color: 'rgba(255,246,226,0.78)', marginTop: '4px' }}>
+                  {mpSaveSummary
+                    ? t(`第 ${mpSaveSummary.act} 幕 · 第 ${mpSaveSummary.floor} 层 · ${mpSaveSummary.cnt} 名玩家 — 房主可重建房间等待原队友重连继续`, `Act ${mpSaveSummary.act} · Floor ${mpSaveSummary.floor} · ${mpSaveSummary.cnt} Players`)
+                    : t('房主可重建房间并分享新房间码，等待队友加入后继续冒险', 'Host can reopen the saved run and wait for teammates to rejoin')}
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: '10px', flexShrink: 0 }}>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleHostSaved}
+                  style={{
+                    padding: '12px 22px', borderRadius: '12px', fontSize: '20px', fontWeight: 700, cursor: busy ? 'wait' : 'pointer',
+                    background: 'linear-gradient(180deg, #5be398 0%, #2ca364 100%)', border: 'none', color: '#062013',
+                  }}
+                >
+                  {busy ? t('加载中...', 'Loading...') : t('继续上次联机', 'Continue Saved Run')}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleAbandonSavedMp}
+                  style={{
+                    padding: '12px 16px', borderRadius: '12px', fontSize: '17px', fontWeight: 700, cursor: 'pointer',
+                    background: 'rgba(225, 68, 85, 0.18)', border: '1px solid rgba(225, 68, 85, 0.45)', color: '#ff9aa5',
+                  }}
+                >
+                  {t('清除存档', 'Delete')}
+                </button>
+              </div>
             </div>
           )}
 
@@ -292,6 +427,128 @@ export function MultiplayerScreen() {
               </button>
             </div>
           </div>
+        </div>
+        <BackButton enabled={!busy} onClick={handleBack} />
+      </div>
+    );
+  }
+
+  if (phase === 'loaded_lobby') {
+    const sess = sessionRef.current;
+    const lobby = sess?.lobby;
+    const savedPlayers = list(lobby?.Run?.Players ?? []);
+    const connectedSet = new Set(list(lobby?.ConnectedPlayerIds ?? []).map((id: any) => Number(id)));
+    const localId = Number(sess?.localPeerId ?? 1);
+    const localReady = Boolean(safe(() => lobby?.IsPlayerReady(localId), false));
+    const inviteUrl = `${window.location.origin}${window.location.pathname}?room=${sess?.roomCode}`;
+    const copyText = (text: string, kind: 'code' | 'link') => {
+      navigator.clipboard?.writeText(text).then(() => {
+        setCopied(kind);
+        setTimeout(() => setCopied(''), 2000);
+      }).catch(() => {});
+    };
+
+    return (
+      <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff6e2', fontFamily: 'Kreon, serif' }}>
+        <div
+          style={{
+            width: '780px', padding: '38px 46px', borderRadius: '26px',
+            background: 'rgba(14, 17, 26, 0.9)', border: '2px solid rgba(91, 227, 152, 0.45)',
+            boxShadow: '0 24px 80px rgba(0,0,0,0.7)', backdropFilter: 'blur(14px)',
+          }}
+        >
+          <div style={{ textAlign: 'center', marginBottom: '22px' }}>
+            <div style={{ fontSize: '36px', fontWeight: 700, color: '#6ff0a8' }}>
+              {t('继续多人联机存档', 'Resume Saved Co-op Run')}
+            </div>
+            <div style={{ fontSize: '18px', color: 'rgba(255,246,226,0.72)', marginTop: '6px' }}>
+              {t(`第 ${(lobby?.Run?.CurrentActIndex ?? 0) + 1} 幕 · 第 ${lobby?.Run?.ActFloor ?? 1} 层 — 等待所有原队友重新连入并点击准备`, `Act ${(lobby?.Run?.CurrentActIndex ?? 0) + 1} · Floor ${lobby?.Run?.ActFloor ?? 1}`)}
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '16px',
+              padding: '14px 22px', borderRadius: '16px', marginBottom: '24px',
+              background: 'rgba(0,0,0,0.4)', border: '1px solid rgba(239, 200, 81, 0.35)',
+            }}
+          >
+            <span style={{ fontSize: '20px', color: 'rgba(255,246,226,0.75)' }}>{t('房间码', 'Room Code')}:</span>
+            <span style={{ fontSize: '34px', fontWeight: 700, color: '#efc851', letterSpacing: '5px', fontFamily: 'monospace' }}>{sess?.roomCode}</span>
+            <button
+              type="button"
+              onClick={() => copyText(sess?.roomCode || '', 'code')}
+              style={{
+                padding: '8px 14px', borderRadius: '10px', fontSize: '16px', fontWeight: 700, cursor: 'pointer',
+                background: 'rgba(239, 200, 81, 0.2)', border: '1px solid rgba(239, 200, 81, 0.5)', color: '#efc851',
+              }}
+            >
+              {copied === 'code' ? t('已复制', 'Copied') : t('复制房间码', 'Copy Code')}
+            </button>
+            <button
+              type="button"
+              onClick={() => copyText(inviteUrl, 'link')}
+              style={{
+                padding: '8px 14px', borderRadius: '10px', fontSize: '16px', fontWeight: 700, cursor: 'pointer',
+                background: 'rgba(114, 198, 255, 0.18)', border: '1px solid rgba(114, 198, 255, 0.45)', color: '#72c6ff',
+              }}
+            >
+              {copied === 'link' ? t('已复制', 'Copied') : t('复制邀请链接', 'Copy Link')}
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '26px' }}>
+            {savedPlayers.map((p: any, idx: number) => {
+              const pid = Number(p.NetId);
+              const ch = safe(() => G.ModelDb.GetById(G.CharacterModel, p.CharacterId), null);
+              const chName = safe(() => ch?.Title?.GetFormattedText(), '') || String(p.CharacterId?.Entry || 'Player');
+              const connected = connectedSet.has(pid);
+              const ready = Boolean(safe(() => lobby?.IsPlayerReady(pid), false));
+              return (
+                <div
+                  key={pid}
+                  style={{
+                    display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+                    padding: '14px 20px', borderRadius: '14px',
+                    background: connected ? 'rgba(91, 227, 152, 0.12)' : 'rgba(255,255,255,0.04)',
+                    border: `1px solid ${connected ? 'rgba(91, 227, 152, 0.45)' : 'rgba(255,255,255,0.12)'}`,
+                  }}
+                >
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+                    <span style={{ fontSize: '20px', fontWeight: 700, color: '#efc851' }}>
+                      {pid === 1 ? t('房主', 'Host') : t(`玩家 ${idx + 1}`, `Player ${idx + 1}`)}
+                    </span>
+                    <span style={{ fontSize: '20px' }}>{chName}</span>
+                    <span style={{ fontSize: '16px', color: 'rgba(255,246,226,0.65)' }}>
+                      HP {p.CurrentHp}/{p.MaxHp}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: '18px', fontWeight: 700, color: ready ? '#6ff0a8' : connected ? '#efc851' : 'rgba(255,246,226,0.45)' }}>
+                    {ready ? t('已就绪 ✓', 'Ready ✓') : connected ? t('已连入，等待准备', 'Connected') : t('等待重连加入...', 'Waiting...')}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              playOneShot('event:/sfx/ui/clicks/ui_click');
+              lobby?.SetReady(!localReady);
+              bump();
+            }}
+            style={{
+              width: '100%', height: '58px', borderRadius: '14px', fontSize: '24px', fontWeight: 700, cursor: 'pointer',
+              background: localReady
+                ? 'rgba(255,255,255,0.12)'
+                : 'linear-gradient(180deg, #5be398 0%, #2ca364 100%)',
+              border: localReady ? '1px solid rgba(255,255,255,0.3)' : 'none',
+              color: localReady ? '#fff6e2' : '#062013',
+            }}
+          >
+            {localReady ? t('取消准备', 'Cancel Ready') : t('准备继续冒险', 'Ready to Continue')}
+          </button>
         </div>
         <BackButton enabled={!busy} onClick={handleBack} />
       </div>

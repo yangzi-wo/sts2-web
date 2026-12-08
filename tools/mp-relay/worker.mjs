@@ -48,6 +48,14 @@ export class RoomRelay extends DurableObject {
           target_peer_id INTEGER NOT NULL,
           payload BLOB NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS uid_map (
+          uid TEXT PRIMARY KEY,
+          peer_id INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS room_props (
+          k TEXT PRIMARY KEY,
+          v TEXT NOT NULL
+        );
       `);
     });
   }
@@ -163,6 +171,8 @@ export class RoomRelay extends DurableObject {
     const isReconnect = url.searchParams.get("reconnect") === "1";
     const reqPeerId = Number(url.searchParams.get("peerId") || 0);
     const reqToken = url.searchParams.get("token") || "";
+    const clientUid = (url.searchParams.get("uid") || "").trim().slice(0, 64);
+    const loadPeersRaw = (url.searchParams.get("loadPeers") || "").trim();
 
     const sockets = this.ctx.getWebSockets();
     const hostWs = sockets.find((w) => w.deserializeAttachment()?.role === "host") || null;
@@ -225,6 +235,18 @@ export class RoomRelay extends DurableObject {
         token,
         maxPlayers
       );
+      if (loadPeersRaw) {
+        const parsedPeers = loadPeersRaw
+          .split(",")
+          .map((x) => Number(x.trim()))
+          .filter((n) => Number.isInteger(n) && n > 1);
+        this.ctx.storage.sql.exec(
+          "INSERT INTO room_props (k, v) VALUES ('load_peers', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+          JSON.stringify(parsedPeers)
+        );
+      } else {
+        this.ctx.storage.sql.exec("DELETE FROM room_props WHERE k = 'load_peers'");
+      }
       server.serializeAttachment({ role: "host", peerId: 1, token, maxPlayers });
       this.ctx.acceptWebSocket(server, ["host"]);
       await this._scheduleNextAlarm();
@@ -282,7 +304,58 @@ export class RoomRelay extends DurableObject {
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    const peerId = this._nextPeerId();
+    // Determine peerId:
+    // 1) Reuse previously mapped peerId for the same persistent clientUid (enables mid-run & reload rejoin).
+    // 2) If this is a loaded-save room (load_peers), pick an unoccupied saved peerId so client matches LoadRunLobby.
+    // 3) Otherwise allocate a fresh peerId.
+    let peerId = 0;
+    if (clientUid) {
+      const mapped = this.ctx.storage.sql.exec("SELECT peer_id FROM uid_map WHERE uid = ?", clientUid).toArray();
+      if (mapped.length > 0 && Number(mapped[0].peer_id) > 1) {
+        peerId = Number(mapped[0].peer_id);
+        const oldWs = this._getSocketByPeerId(peerId);
+        if (oldWs) {
+          oldWs.serializeAttachment(null);
+          try { oldWs.close(4009, "Replaced by fresh rejoin"); } catch { /* ignore */ }
+        }
+        const hadSession = Boolean(this._getSession(peerId));
+        this._deleteSession(peerId);
+        if (hadSession && hostWs) {
+          try { hostWs.send(JSON.stringify({ type: "peer_disconnect", peerId })); } catch { /* ignore */ }
+        }
+      }
+    }
+
+    if (!peerId) {
+      const lpRows = this.ctx.storage.sql.exec("SELECT v FROM room_props WHERE k = 'load_peers'").toArray();
+      if (lpRows.length > 0) {
+        try {
+          const savedPeers = JSON.parse(String(lpRows[0].v));
+          if (Array.isArray(savedPeers)) {
+            for (const cand of savedPeers) {
+              const pid = Number(cand);
+              if (pid > 1 && !this._getSession(pid)) {
+                peerId = pid;
+                break;
+              }
+            }
+          }
+        } catch { /* ignore */ }
+      }
+    }
+
+    if (!peerId) {
+      peerId = this._nextPeerId();
+    }
+
+    if (clientUid) {
+      this.ctx.storage.sql.exec(
+        "INSERT INTO uid_map (uid, peer_id) VALUES (?, ?) ON CONFLICT(uid) DO UPDATE SET peer_id = excluded.peer_id",
+        clientUid,
+        peerId
+      );
+    }
+
     const token = crypto.randomUUID();
     this.ctx.storage.sql.exec(
       "INSERT OR REPLACE INTO sessions (peer_id, role, token, max_players, disconnected_at) VALUES (?, 'client', ?, ?, NULL)",
@@ -420,6 +493,8 @@ export class RoomRelay extends DurableObject {
     }
     this.ctx.storage.sql.exec("DELETE FROM sessions");
     this.ctx.storage.sql.exec("DELETE FROM pending_frames");
+    this.ctx.storage.sql.exec("DELETE FROM uid_map");
+    this.ctx.storage.sql.exec("DELETE FROM room_props");
   }
 
   async alarm() {

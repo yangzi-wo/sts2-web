@@ -115,6 +115,9 @@ function PauseMenu() {
   const saveAndQuit = async () => {
     setQuitting(true);
     try {
+      if (rm.ShouldSave && rm.IsInProgress && rm.NetService?.Type === G.NetGameType.Host) {
+        await safe(() => G.SaveManager.Instance.SaveRun(null, true), undefined);
+      }
       await G.SaveManager.Instance.CurrentRunSaveTask;
       await $.vfs.flush();
       safe(() => rm.ActionQueueSet.Reset(), undefined);

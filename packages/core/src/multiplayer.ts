@@ -240,7 +240,14 @@ function installENetTransport() {
             emitMpStatus({ state: 'reconnected', peerId: Number(msg.peerId) });
           } else if (msg.type === 'peer_connect' && msg.peerId) {
             const pid = Number(msg.peerId);
-            if (conn._peers.has(pid)) return;
+            const prev = conn._peers.get(pid);
+            if (prev) {
+              conn._peers.delete(pid);
+              if (prev._state !== PEER_DISCONNECTED) {
+                prev._state = PEER_DISCONNECTED;
+                conn._queue.push({ type: EVENT_DISCONNECT, peer: prev, channel: 0 });
+              }
+            }
             const peer = createPeerInstance(
               pid,
               PEER_CONNECTED,
@@ -408,7 +415,9 @@ function installENetTransport() {
     if (!room) {
       return createPeerInstance(1, PEER_DISCONNECTED, () => 1, () => {});
     }
-    const pid = room.nextPeerId++;
+    let pid = 2;
+    while (room.clients.has(pid)) pid++;
+    if (pid >= room.nextPeerId) room.nextPeerId = pid + 1;
     let clientPeerOnHost: any = null;
     const clientPeerOnClient = createPeerInstance(
       1,
@@ -470,6 +479,41 @@ function installENetTransport() {
     return [wrapVariant(ev.type), wrapVariant(ev.peer), wrapVariant(0), wrapVariant(ev.channel)];
   };
 
+  // Ensure ENetHost cleans up _connectedPeers on transport-level EVENT_DISCONNECT (type 2 / num 3),
+  // otherwise rejoining with the same peerId triggers IdCollision in DoClientHandshake.
+  const ENetHostCls = g.ENetHost;
+  if (ENetHostCls && !ENetHostCls.prototype._sts2DisconnectPatched) {
+    ENetHostCls.prototype._sts2DisconnectPatched = true;
+    ENetHostCls.prototype.Update = function () {
+      this.AssertHostStarted();
+      let $r: any, $c: boolean, output: any;
+      while ($r = { v: undefined }, $c = g.ENetConnectionExtension.TryService(this._connection, $r), output = $r.v, $c) {
+        const type = output.type;
+        const num = type - (-1);
+        if (num <= 4) {
+          switch (num) {
+            case 3: {
+              const conn = this.GetConnectionByPeer(output.peer);
+              if (conn != null) {
+                this.HandleClientDisconnection(conn, g.NetError.Quit, true);
+              }
+              continue;
+            }
+            case 0:
+              this._logger.Error('Got error from ENetConnection! TODO: Expand me', 1);
+              continue;
+            case 2:
+              g.TaskHelper.RunSafely(this.DoClientHandshake(output.peer));
+              continue;
+            case 4:
+              this.HandlePacketReceived(output);
+              continue;
+          }
+        }
+      }
+    };
+  }
+
   ENetConn.prototype.Flush = function () {};
 
   ENetConn.prototype.Destroy = function () {
@@ -500,9 +544,33 @@ installENetTransport();
 const DEFAULT_PRIMARY_RELAY = 'wss://sts2.yangziqwq.org/mp';
 const DEFAULT_FALLBACK_RELAY = 'wss://sts2-mp-relay.yzi606999.workers.dev';
 
-export function resolveRelayEndpoints(roomCode: string, role: 'host' | 'client', maxPlayers = 4): string[] {
+export function getPersistentClientUid(): string {
+  try {
+    if (typeof localStorage === 'undefined') return '';
+    let uid = localStorage.getItem('sts2_mp_uid');
+    if (!uid) {
+      uid = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      localStorage.setItem('sts2_mp_uid', uid);
+    }
+    return uid;
+  } catch {
+    return '';
+  }
+}
+
+export function resolveRelayEndpoints(
+  roomCode: string,
+  role: 'host' | 'client',
+  maxPlayers = 4,
+  opts?: { uid?: string; loadPeers?: number[] }
+): string[] {
   const code = encodeURIComponent(roomCode.trim().toUpperCase());
-  const qs = `role=${role}&max=${maxPlayers}`;
+  const params = new URLSearchParams({ role, max: String(maxPlayers) });
+  if (opts?.uid) params.set('uid', opts.uid);
+  if (opts?.loadPeers?.length) params.set('loadPeers', opts.loadPeers.join(','));
+  const qs = params.toString();
   const custom = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('relay') : null;
   if (custom) return [`${custom.replace(/\/+$/, '')}/room/${code}?${qs}`];
 
@@ -682,10 +750,13 @@ export function getActiveNetService() {
 let virtualPortSeq = 10000;
 
 export interface MpSessionHandle {
+  kind: 'lobby' | 'loaded_lobby' | 'rejoin';
   role: 'host' | 'client';
   roomCode: string;
   netService: any;
-  lobby: any;
+  lobby?: any;
+  rejoinResponse?: any;
+  gameMode?: number;
   localPeerId: number;
 }
 
@@ -718,7 +789,48 @@ export async function createHostedLobby(lobbyListener: any, maxPlayers = 4, cust
   const maxMpAsc = g.SaveManager.Instance.Progress?.MaxMultiplayerAscension ?? 0;
   lobby.AddLocalHostPlayer(unlockState, maxMpAsc);
 
-  return { role: 'host', roomCode, netService, lobby, localPeerId: 1 };
+  return { kind: 'lobby', role: 'host', roomCode, netService, lobby, localPeerId: 1 };
+}
+
+export async function createLoadedHostedLobby(lobbyListener: any, customRoomCode?: string): Promise<MpSessionHandle> {
+  installENetTransport();
+  stopActiveNetService(true);
+
+  const sm = g.SaveManager.Instance;
+  const res = sm.LoadAndCanonicalizeMultiplayerRunSave(1);
+  if (!res?.Success || !res.SaveData) {
+    throw new Error('INVALID_MULTIPLAYER_SAVE');
+  }
+  const save = res.SaveData;
+  const savedPlayers = Array.from(save.Players as any[]);
+  const maxPlayers = Math.max(2, Math.min(8, savedPlayers.length));
+  const loadPeers = savedPlayers
+    .map((p: any) => Number(p.NetId))
+    .filter((id: number) => Number.isFinite(id) && id > 1);
+
+  const roomCode = (customRoomCode || generateRoomCode(6)).trim().toUpperCase();
+  const urls = resolveRelayEndpoints(roomCode, 'host', maxPlayers, { loadPeers });
+  const pre = await connectRelaySocket(urls, 'host');
+  const port = ++virtualPortSeq;
+  pendingSockets.set(`host:${port}`, pre);
+
+  const netService = new g.NetHostGameService().$ctor_NetHostGameService();
+  const err = netService.StartENetHost(port, maxPlayers);
+  if (err != null && err.errorReason) {
+    try { pre.ws.close(); } catch {}
+    throw new Error('START_HOST_FAILED');
+  }
+
+  bindActiveNetService(netService, pre.ws);
+
+  const lobby = new g.LoadRunLobby().$ctor_LoadRunLobby$INetGameService_ILoadRunLobbyListener_SerializableRun(
+    netService,
+    lobbyListener,
+    save
+  );
+  lobby.AddLocalHostPlayer();
+
+  return { kind: 'loaded_lobby', role: 'host', roomCode, netService, lobby, localPeerId: 1 };
 }
 
 export async function joinHostedLobby(roomCodeRaw: string, lobbyListener: any): Promise<MpSessionHandle> {
@@ -728,7 +840,8 @@ export async function joinHostedLobby(roomCodeRaw: string, lobbyListener: any): 
   const roomCode = roomCodeRaw.trim().toUpperCase();
   if (!roomCode) throw new Error('EMPTY_ROOM_CODE');
 
-  const urls = resolveRelayEndpoints(roomCode, 'client', 4);
+  const uid = getPersistentClientUid();
+  const urls = resolveRelayEndpoints(roomCode, 'client', 4, { uid });
   const pre = await connectRelaySocket(urls, 'client');
   const port = ++virtualPortSeq;
   const virtualIp = `relay-${roomCode}`;
@@ -754,6 +867,28 @@ export async function joinHostedLobby(roomCodeRaw: string, lobbyListener: any): 
   // Take over per-frame Update() immediately after JoinFlow.Begin stops its temporary loop
   bindActiveNetService(netService, pre.ws);
 
+  const sessionState = joinResult.sessionState;
+  if (sessionState === g.RunSessionState.InLoadedLobby && joinResult.loadJoinResponse) {
+    const lobby = new g.LoadRunLobby().$ctor_LoadRunLobby$INetGameService_ILoadRunLobbyListener_ClientLoadJoinResponseMessage(
+      netService,
+      lobbyListener,
+      joinResult.loadJoinResponse
+    );
+    return { kind: 'loaded_lobby', role: 'client', roomCode, netService, lobby, localPeerId: pre.assignedPeerId };
+  }
+
+  if (sessionState === g.RunSessionState.Running && joinResult.rejoinResponse) {
+    return {
+      kind: 'rejoin',
+      role: 'client',
+      roomCode,
+      netService,
+      rejoinResponse: joinResult.rejoinResponse,
+      gameMode: joinResult.gameMode,
+      localPeerId: pre.assignedPeerId,
+    };
+  }
+
   const lobby = new g.StartRunLobby().$ctor_StartRunLobby$4(
     joinResult.gameMode ?? g.GameMode.Standard,
     netService,
@@ -762,11 +897,11 @@ export async function joinHostedLobby(roomCodeRaw: string, lobbyListener: any): 
   );
   lobby.InitializeFromMessage(joinResult.joinResponse);
 
-  return { role: 'client', roomCode, netService, lobby, localPeerId: pre.assignedPeerId };
+  return { kind: 'lobby', role: 'client', roomCode, netService, lobby, localPeerId: pre.assignedPeerId };
 }
 
 /** Launch a multiplayer run from StartRunLobby.BeginRun callback (both Host and Client execute this).
- *  IMPORTANT: shouldSave is false so live multiplayer runs never overwrite or touch the player's local singleplayer save. */
+ *  Host saves to current_run_mp.save (isolated from singleplayer current_run.save). */
 export async function launchMultiplayerRunFromLobby(opts: {
   lobby: any;
   seed: string;
@@ -793,10 +928,60 @@ export async function launchMultiplayerRunFromLobby(opts: {
   const mutableActs = Array.from(acts).map((a: any) => a.ToMutable());
   const runState = g.RunState.CreateForNewRun(players, mutableActs, modifiers ?? [], lobby.Ascension ?? 0, seed);
   const rm = g.RunManager.Instance;
-  rm.SetUpNewMultiPlayer(runState, lobby, false, lobby.DailyTime ?? null);
+  const isHost = lobby.NetService?.Type === g.NetGameType.Host;
+  rm.SetUpNewMultiPlayer(runState, lobby, isHost, lobby.DailyTime ?? null);
   await rm.FinalizeStartingRelics();
   rm.Launch();
   attach?.(runState);
   await rm.EnterAct(0, false);
+  return runState;
+}
+
+/** Launch a saved multiplayer run from LoadRunLobby.BeginRun callback (both Host and Client execute this). */
+export async function launchSavedMultiplayerRunFromLobby(opts: {
+  lobby: any;
+  attach?: (runState: any) => void;
+}) {
+  const { lobby, attach } = opts;
+  const save = lobby.Run;
+  const runState = g.RunState.FromSerializable(save);
+  lobby.CleanUp(false);
+  const rm = g.RunManager.Instance;
+  rm.SetUpSavedMultiPlayer(runState, lobby);
+  rm.ShouldSave = lobby.NetService?.Type === g.NetGameType.Host;
+  rm.Launch();
+  attach?.(runState);
+  await rm.GenerateMap();
+  const preFinished = save.PreFinishedRoom
+    ? g.AbstractRoom.FromSerializable$SerializableRoom_IRunState(save.PreFinishedRoom, runState)
+    : null;
+  await rm.LoadIntoLatestMapCoord(preFinished);
+  return runState;
+}
+
+/** Rejoin an in-progress multiplayer run from ClientRejoinResponseMessage (Client only). */
+export async function rejoinMultiplayerRun(opts: {
+  netService: any;
+  rejoinResponse: any;
+  attach?: (runState: any) => void;
+}) {
+  const { netService, rejoinResponse, attach } = opts;
+  const save = rejoinResponse.serializableRun;
+  const runState = g.RunState.FromSerializable(save);
+  const inputSync = new g.PeerInputSynchronizer().$ctor_PeerInputSynchronizer(netService);
+  const rm = g.RunManager.Instance;
+  rm.SetUpSavedMultiPlayer(runState, {
+    Run: save,
+    NetService: netService,
+    InputSynchronizer: inputSync,
+  });
+  rm.ShouldSave = false;
+  rm.Launch();
+  attach?.(runState);
+  await rm.GenerateMap();
+  const preFinished = save.PreFinishedRoom
+    ? g.AbstractRoom.FromSerializable$SerializableRoom_IRunState(save.PreFinishedRoom, runState)
+    : null;
+  await rm.LoadIntoLatestMapCoord(preFinished);
   return runState;
 }

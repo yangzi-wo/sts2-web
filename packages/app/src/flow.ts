@@ -93,6 +93,24 @@ export async function startMultiplayerRun(opts: { lobby: any; seed: string; acts
   });
   invalidate();
 }
+export async function startSavedMultiplayerRun(opts: { lobby: any }) {
+  resetUi();
+  ui.menuStack = [];
+  await G.launchSavedMultiplayerRunFromLobby({
+    ...opts,
+    attach: (rs: any) => { run = rs; attachRun(rs); },
+  });
+  invalidate();
+}
+export async function rejoinActiveMultiplayerRun(opts: { netService: any; rejoinResponse: any }) {
+  resetUi();
+  ui.menuStack = [];
+  await G.rejoinMultiplayerRun({
+    ...opts,
+    attach: (rs: any) => { run = rs; attachRun(rs); },
+  });
+  invalidate();
+}
 
 export function abandonRun() { G.abandonSavedRun(); invalidate(); }
 /** NGame.ReturnToMainMenu: fade to black, clean up the run, load the main menu (which fades itself in). */

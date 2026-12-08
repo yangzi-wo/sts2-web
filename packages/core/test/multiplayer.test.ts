@@ -351,4 +351,120 @@ describe('Multiplayer ENet transport & StartRunLobby handshake', () => {
       (globalThis as any).WebSocket = origWs;
     }
   });
+
+  it('supports LoadRunLobby saved multiplayer resume and mid-run ClientRejoinRequestMessage', async () => {
+    const G: any = boot();
+    const fakeTree = { ToSignal: () => new Promise((r) => setTimeout(r, 5)) };
+    const port = 19112;
+    const host = new G.NetHostGameService().$ctor_NetHostGameService();
+    const err = host.StartENetHost(port, 4);
+    expect(err).toBeNull();
+
+    // Build a minimal 2-player SerializableRun via RunManager.ToSave
+    const unlock = G.UnlockState.FromSerializable(G.SaveManager.Instance.GenerateUnlockStateFromProgress().ToSerializable());
+    const chars = Array.from(G.ModelDb.AllCharacters) as any[];
+    const p1 = G.Player.CreateForNewRun$CharacterModel_UnlockState_UInt64(chars[0], unlock, 1);
+    const p2 = G.Player.CreateForNewRun$CharacterModel_UnlockState_UInt64(chars[1], unlock, 2);
+    const acts = Array.from(G.ActModel.GetDefaultList()).map((a: any) => a.ToMutable());
+    const initState = G.RunState.CreateForNewRun([p1, p2], acts, [], 0, 'SAVEDSEED');
+    const savedRm = G.RunManager.Instance;
+    savedRm.SetUpNewSinglePlayer(initState, false);
+    savedRm.Launch();
+    await savedRm.GenerateMap();
+    const serializableRun = savedRm.ToSave(null);
+    savedRm.CleanUp(false);
+
+    // 1) Host opens LoadRunLobby
+    let hostLoadBegin = false;
+    let clientLoadBegin = false;
+    const hostLoadListener = {
+      PlayerConnected() {},
+      PlayerReadyChanged() {},
+      RemotePlayerDisconnected() {},
+      LocalPlayerDisconnected() {},
+      ShouldAllowRunToBegin: async () => true,
+      BeginRun() { hostLoadBegin = true; },
+    };
+    const hostLobby = new G.LoadRunLobby().$ctor_LoadRunLobby$INetGameService_ILoadRunLobbyListener_SerializableRun(
+      host,
+      hostLoadListener,
+      serializableRun
+    );
+    hostLobby.AddLocalHostPlayer();
+
+    let clientLobby: any = null;
+    const clientLoadListener = {
+      PlayerConnected() {},
+      PlayerReadyChanged() {},
+      RemotePlayerDisconnected() {},
+      LocalPlayerDisconnected() {},
+      BeginRun() { clientLoadBegin = true; },
+    };
+
+    const init = new G.ENetClientConnectionInitializer().$ctor_ENetClientConnectionInitializer(2, '127.0.0.1', port);
+    const joinFlow = new G.JoinFlow().$ctor_JoinFlow();
+    const timer = setInterval(() => {
+      try { host.Update(); } catch {}
+    }, 10);
+    let joinRes: any;
+    try {
+      joinRes = await joinFlow.Begin(init, fakeTree);
+    } finally {
+      clearInterval(timer);
+    }
+    expect(joinRes.sessionState).toBe(G.RunSessionState.InLoadedLobby);
+    expect(joinRes.loadJoinResponse).toBeTruthy();
+
+    clientLobby = new G.LoadRunLobby().$ctor_LoadRunLobby$INetGameService_ILoadRunLobbyListener_ClientLoadJoinResponseMessage(
+      joinFlow.NetService,
+      clientLoadListener,
+      joinRes.loadJoinResponse
+    );
+    expect(Array.from(clientLobby.ConnectedPlayerIds)).toContain(1);
+    expect(Array.from(clientLobby.ConnectedPlayerIds)).toContain(2);
+
+    // Both ready -> BeginRun fires
+    hostLobby.SetReady(true);
+    clientLobby.SetReady(true);
+    for (let i = 0; i < 40 && (!hostLoadBegin || !clientLoadBegin); i++) {
+      host.Update();
+      joinFlow.NetService.Update();
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(hostLoadBegin).toBe(true);
+    expect(clientLoadBegin).toBe(true);
+
+    // Launch saved multiplayer run on Host, then simulate Client reconnecting mid-run with same NetId=2
+    const hostRunState = G.RunState.FromSerializable(hostLobby.Run);
+    hostLobby.CleanUp(false);
+    savedRm.SetUpSavedMultiPlayer(hostRunState, hostLobby);
+    savedRm.Launch();
+    await savedRm.GenerateMap();
+
+    clientLobby.CleanUp(false);
+    joinFlow.NetService.Disconnect(0, true);
+    for (let i = 0; i < 10; i++) {
+      host.Update();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    // Fresh client connection with same peerId=2 while Host is running -> RunSessionState.Running + ClientRejoinResponseMessage
+    const rejoinInit = new G.ENetClientConnectionInitializer().$ctor_ENetClientConnectionInitializer(2, '127.0.0.1', port);
+    const rejoinFlow = new G.JoinFlow().$ctor_JoinFlow();
+    const timer2 = setInterval(() => {
+      try { host.Update(); } catch {}
+    }, 10);
+    let rejoinRes: any;
+    try {
+      rejoinRes = await rejoinFlow.Begin(rejoinInit, fakeTree);
+    } finally {
+      clearInterval(timer2);
+    }
+    expect(rejoinRes.sessionState).toBe(G.RunSessionState.Running);
+    expect(rejoinRes.rejoinResponse?.serializableRun).toBeTruthy();
+
+    rejoinFlow.NetService.Disconnect(0, true);
+    savedRm.CleanUp(false);
+    host.Disconnect(0, true);
+  }, 15000);
 });
