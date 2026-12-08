@@ -302,6 +302,7 @@ export class CreatureView extends NCreature {
   StartReviveAnim() { this.dying = false; this.SetAnimationTrigger('Revive'); this.setHitbox(true); }
   // ---------------------------------------------- IntentContainer
   /** The NIntent children, IntentContainer.Modulate.a (creature.tscn: 0) and the element that shows it. */
+  get IntentContainer() { return { GlobalPosition: this.VfxSpawnPosition }; }
   intents: IntentNode[] = [];
   IntentA = 0;
   intentEl: HTMLElement | null = null;
@@ -1679,6 +1680,15 @@ G.PileTypeExtensions.GetTargetPosition = (type: number, node: any) => {
 };
 NGame.IsReleaseGame = () => true;
 NGame.IsMainThread = () => true;
+const NErrorPopup = N('CommonUi.NErrorPopup');
+if (NErrorPopup) {
+  NErrorPopup.Create = (info: any) => {
+    const msg = safeGet(() => info?.GetErrorMessage?.()?.GetFormattedText?.() ?? info?.ToString?.() ?? String(info ?? ''), '连接已断开');
+    ui.toast = `联机已断开：${msg}`;
+    invalidate();
+    return null;
+  };
+}
 
 // ------------------------------------------------------------------ install
 export const mapView = new MapView();

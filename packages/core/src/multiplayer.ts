@@ -480,7 +480,7 @@ export function bindActiveNetService(netService: any, ws?: WebSocket | null) {
       if (ws.readyState === WebSocket.OPEN) {
         try { ws.send(JSON.stringify({ type: 'ping', t: Date.now() })); } catch {}
       }
-    }, 20000);
+    }, 10000);
   }
 }
 

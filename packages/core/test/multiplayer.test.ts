@@ -258,6 +258,24 @@ describe('Multiplayer ENet transport & StartRunLobby handshake', () => {
 
       const allQueued = Array.from((hostQSet as any)._actionQueues ?? []).flatMap((q: any) => Array.from(q.actions ?? []));
       expect(allQueued.some((a: any) => a instanceof G.PickRelicAction)).toBe(true);
+
+      // Test NetPlayCardAction serialization & ActionQueueSynchronizer sync across Host and Client
+      hostQSync.SetCombatState(G.ActionSynchronizerCombatState.PlayPhase);
+      clientQSync.SetCombatState(G.ActionSynchronizerCombatState.PlayPhase);
+      const strikeCard = hostRs.GetPlayer(2).Deck.Cards[0];
+      const netCard = new G.NetCombatCard().$zero_NetCombatCard();
+      netCard.CombatCardIndex = 0;
+      const netPlay = new G.NetPlayCardAction().$zero_NetPlayCardAction();
+      netPlay.card = netCard;
+      netPlay.modelId = strikeCard.Id;
+      netPlay.targetId = 1;
+      const playMsg = new G.RequestEnqueueActionMessage().$zero_RequestEnqueueActionMessage();
+      playMsg.action = netPlay;
+      playMsg.location = loc1;
+      clientNet.SendMessage$2(G.RequestEnqueueActionMessage, playMsg);
+      await new Promise((r) => setTimeout(r, 60));
+      const hostPlayQueued = Array.from((hostQSet as any)._actionQueues ?? []).flatMap((q: any) => Array.from(q.actions ?? []));
+      expect(hostPlayQueued.some((a: any) => a instanceof G.PlayCardAction)).toBe(true);
     } finally {
       clearInterval(pump);
       try { hostNet.Disconnect(0, true); } catch {}
