@@ -1,4 +1,4 @@
-import { render } from 'preact';
+import { Component, render, type ComponentChildren } from 'preact';
 import './style.css';
 import { G, $ } from './game';
 import { ui, setRenderer, startLoop, invalidate, type Screen } from './store';
@@ -113,12 +113,39 @@ window.addEventListener('keydown', (e) => {
 });
 // dev only: ?scene=scenes/rest_site/hive_rest_site.tscn shows one converted scene full-screen (renderer checks)
 const debugScene = import.meta.env.DEV ? new URLSearchParams(location.search).get('scene') : null;
+
+class AppErrorBoundary extends Component<{ children: ComponentChildren }, { error: any }> {
+  state = { error: null as any };
+  static getDerivedStateFromError(error: any) { return { error }; }
+  componentDidCatch(error: any) {
+    console.error('[AppErrorBoundary]', error);
+    reportError('boundary', error);
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div class="viewport" style={{ display: 'grid', placeItems: 'center', background: 'rgba(8,10,16,0.92)', color: '#fff6e2', zIndex: 9999 }}>
+          <div style={{ maxWidth: '640px', padding: '28px 32px', borderRadius: '16px', background: 'rgba(18,22,34,0.96)', border: '1px solid rgba(239,200,81,0.45)', fontFamily: 'Kreon, serif', textAlign: 'center' }}>
+            <div style={{ fontSize: '28px', fontWeight: 700, marginBottom: '12px', color: '#ff7b86' }}>画面渲染遇到异常</div>
+            <div style={{ fontSize: '15px', opacity: 0.85, marginBottom: '20px', wordBreak: 'break-word' }}>{String(this.state.error?.message ?? this.state.error)}</div>
+            <div style={{ display: 'flex', gap: '14px', justifyContent: 'center' }}>
+              <button type="button" onClick={() => { this.setState({ error: null }); invalidate(); }} style={{ padding: '10px 22px', borderRadius: '999px', background: '#efc851', color: '#1a1408', fontWeight: 700, cursor: 'pointer', border: 'none' }}>尝试恢复画面</button>
+              <button type="button" onClick={() => location.reload()} style={{ padding: '10px 22px', borderRadius: '999px', background: 'rgba(255,255,255,0.14)', color: '#fff6e2', fontWeight: 700, cursor: 'pointer', border: '1px solid rgba(255,255,255,0.28)' }}>重新载入</button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function App() {
   // AbstractMegaRichTextEffect: PrefsSave.TextEffectsEnabled turns wavy / shaky text off
   document.body.classList.toggle('no-text-fx', !tryOr(() => G.SaveManager.Instance.PrefsSave.TextEffectsEnabled, true));
   if (debugScene && ui.screen !== 'boot') return <div class="viewport"><div class="stage-root"><Backdrop id={debugScene} build={() => fullScreenScene(debugScene)} /></div></div>;
   return (
-    <>
+    <AppErrorBoundary>
       <div class="viewport">
         <div class="stage-root">
           {ui.screen === 'boot' && <div class="boot">Loading…</div>}
@@ -136,7 +163,7 @@ function App() {
       <Tip />
       {ui.toast && <div class="toast" onClick={() => { ui.toast = ''; invalidate(); }}>{ui.toast}</div>}
       <DevConsole />
-    </>
+    </AppErrorBoundary>
   );
 }
 

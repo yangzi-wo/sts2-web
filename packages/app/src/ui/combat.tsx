@@ -71,7 +71,7 @@ export function CombatScreen({ view, visualOnly = false }: { view: any; visualOn
     const fx = new CardFxCanvas('combat', (n) => !!n && (view.Ui.IsAncestorOf(n) || view.CombatVfxContainer.IsAncestorOf(n)), (n) => view.Ui.IsAncestorOf(n));
     if (!visualOnly) void fx.mount(fxHost.current!);
     let raf = 0;
-    const tick = () => { st.sync(); raf = requestAnimationFrame(tick); };
+    const tick = () => { try { st.sync(); } catch (e) { console.error('stage sync failed', e); } raf = requestAnimationFrame(tick); };
     tick();
     return () => { cancelAnimationFrame(raf); st.destroy(); fx.destroy(); };
   }, [view]);
