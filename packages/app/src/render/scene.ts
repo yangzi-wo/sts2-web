@@ -816,15 +816,19 @@ export function regentSkin(name: string) {
   sk.setSkin(sk.data.findSkin(name) as any);
   sk.setSlotsToSetupPose();
 }
+let cachedGradTex: Texture | null = null;
 function randomGradient() {
-  const cv = document.createElement('canvas');
-  cv.width = 264; cv.height = 124;
-  const g = cv.getContext('2d')!;
-  const lg = g.createLinearGradient(0, 0.747 * 124, 0.995 * 264, 0.234 * 124);
-  for (const [o, c] of [[0, '#9F0000'], [0.086, '#996203'], [0.135, '#7E7E00'], [0.278, '#0D5A00'], [0.515, '#001E23'], [0.849, '#004A95'], [1, '#3600DD']] as [number, string][]) lg.addColorStop(o, c);
-  g.fillStyle = lg;
-  g.fillRect(0, 0, 264, 124);
-  const sp = new Sprite(Texture.from(cv));
+  if (!cachedGradTex) {
+    const cv = document.createElement('canvas');
+    cv.width = 264; cv.height = 124;
+    const g = cv.getContext('2d')!;
+    const lg = g.createLinearGradient(0, 0.747 * 124, 0.995 * 264, 0.234 * 124);
+    for (const [o, c] of [[0, '#9F0000'], [0.086, '#996203'], [0.135, '#7E7E00'], [0.278, '#0D5A00'], [0.515, '#001E23'], [0.849, '#004A95'], [1, '#3600DD']] as [number, string][]) lg.addColorStop(o, c);
+    g.fillStyle = lg;
+    g.fillRect(0, 0, 264, 124);
+    cachedGradTex = Texture.from(cv);
+  }
+  const sp = new Sprite(cachedGradTex);
   sp.position.set(-437, -107);
   sp.width = 2634; sp.height = 1236;
   return sp;

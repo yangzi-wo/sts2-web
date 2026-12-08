@@ -417,7 +417,7 @@ function usePotionBelt(me: any) {
 export function TopBar({ rs }: { rs: any }) {
   useEffect(() => { const h = setInterval(() => { if (timerShown()) invalidate(); }, 1000); return () => clearInterval(h); }, []);
   const me = getLocalPlayer(rs);
-  const players = list(rs.Players ?? []);
+  const players = list(rs?.Players ?? []);
   useEffect(() => {
     const offs: Array<() => void> = [];
     for (const p of players) {
@@ -437,6 +437,7 @@ export function TopBar({ rs }: { rs: any }) {
     }
     return () => offs.forEach((f) => f());
   }, [rs, me]);
+  if (!me?.Creature) return null;
   const buttons = N('NRun').Instance?.GlobalUi.TopBar;
   const c = me.Creature;
   const gold = useGoldLabel(me);

@@ -46,15 +46,18 @@ export function viewSize(setting: string, winW: number, winH: number): [number, 
   return r >= 1680 / 1080 ? [1080 * r, 1080] : [1680, 1680 / r];
 }
 
-const apps = new Set<Application>(), listeners = new Set<() => void>();
+const apps = new Set<Application>(), auxApps = new WeakSet<Application>(), listeners = new Set<() => void>();
 function place(a: Application) {
-  a.renderer.resize(view.w, view.h);
+  if (a.renderer.width !== view.w || a.renderer.height !== view.h) a.renderer.resize(view.w, view.h);
   a.stage.position.set(view.ox, view.oy);
 }
 /** A Pixi canvas over the whole viewport, drawing in frame coordinates (style.css .view-canvas places it). */
 export function fullView(a: Application, auxiliary = false) {
   apps.add(a); a.canvas.classList.add('view-canvas'); place(a);
-  if (auxiliary) suspendWhenDetached(a);
+  if (auxiliary) {
+    auxApps.add(a);
+    suspendWhenDetached(a, () => place(a));
+  }
   return a;
 }
 /** For layouts that keep what they computed from the viewport. */
@@ -77,6 +80,8 @@ export function fit() {
   st.setProperty('--ox', `${view.ox}px`);
   st.setProperty('--oy', `${view.oy}px`);
   st.setProperty('--map-dy', `${mapDy()}px`);
-  for (const a of apps) place(a);
+  for (const a of apps) {
+    if (!auxApps.has(a) || a.canvas.isConnected) place(a);
+  }
   for (const fn of listeners) fn();
 }

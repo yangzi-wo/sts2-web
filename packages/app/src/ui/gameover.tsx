@@ -19,7 +19,7 @@ import { Application } from 'pixi.js';
 import { activeStage, creatureSpine, playCreatureAction, visualsKey } from '../render/stage';
 import { playOneShot } from '../audio';
 import { fullView, view } from '../view';
-import { renderResolution } from '../render/quality';
+import { auxResolution } from '../render/quality';
 
 const safe = <T,>(f: () => T, d: T) => { try { return f(); } catch { return d; } };
 const fmt = (ls: any) => safe(() => ls?.GetFormattedText?.() ?? String(ls ?? ''), '');
@@ -131,7 +131,7 @@ const wipeCanvas = () => textureWipe('images/ui/transitions/game_over_transition
 let appP: Promise<Application> | null = null;
 const creaturesApp = () => (appP ??= (async () => {
   const a = new Application();
-  await a.init({ width: 1920, height: 1080, backgroundAlpha: 0, resolution: renderResolution(), autoDensity: true });
+  await a.init({ width: 1920, height: 1080, backgroundAlpha: 0, resolution: auxResolution(), autoDensity: true });
   a.canvas.classList.add('go-creatures-canvas');
   fullView(a, true);
   return a;
